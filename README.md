@@ -89,6 +89,8 @@ The product is not the reviewer. The product is the gate that distrusts it.
 
 ## Quickstart
 
+> **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Install this merge-admission gate directly from `https://github.com/OrionArchitekton/failclosed` (`git clone` or `pip install git+https://github.com/OrionArchitekton/failclosed.git`).
+
 Requires Python 3.9+ and the `gh` CLI (authenticated). Reviewer overrides via
 `failclosed.toml` require Python 3.11+.
 
