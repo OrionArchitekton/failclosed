@@ -89,7 +89,7 @@ The product is not the reviewer. The product is the gate that distrusts it.
 
 ## Quickstart
 
-> **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Get this merge-admission gate by cloning `https://github.com/OrionArchitekton/failclosed` (`git clone`), then run it from the clone (`python run_review_pipeline.py`). Installable packaging is not supported yet.
+> **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Get this merge-admission gate by cloning `https://github.com/OrionArchitekton/failclosed` (`git clone`), then run it from the clone with `python run_review_pipeline.py --context ctx.json --json` as shown below. Installable packaging is not supported yet.
 
 Requires Python 3.9+ and the `gh` CLI (authenticated). Reviewer overrides via
 `failclosed.toml` require Python 3.11+.
