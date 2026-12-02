@@ -9,7 +9,9 @@ authors = [{ name = "Dan Mercede" }]
 keywords = ["code-review", "llm", "ci", "merge-gate", "fail-closed", "agents", "governance"]
 
 [project.urls]
-Homepage = "https://danmercede.com"
+Homepage = "https://www.danmercede.com/works/failclosed/"
+Repository = "https://github.com/OrionArchitekton/failclosed"
+Issues = "https://github.com/OrionArchitekton/failclosed/issues"
 
 [project.optional-dependencies]
 dev = ["ruff", "pytest"]
