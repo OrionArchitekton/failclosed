@@ -58,6 +58,7 @@ from parse_codex_output import (
     normalize_verdict,
     parse_codex_review,
     parse_native_review_stdout,
+    starts_like_json,
     unfixable_findings,
 )
 from resolve_bot_threads import run as resolve_bot_threads_run
@@ -410,10 +411,11 @@ def phase2_review(
 
     # The reviewer output may be structured JSON or rendered text. Try the
     # structured parser first; if it produces nothing parseable, fall back to
-    # the native (rendered-text) parser. Either way the fail-closed gate below
-    # decides whether the result is clean.
+    # the native (rendered-text) parser, unless the output is JSON that does
+    # not parse. Either way the fail-closed gate below decides whether the
+    # result is clean.
     parsed = parse_codex_review(output)
-    if not parsed["parseable"]:
+    if not parsed["parseable"] and not starts_like_json(output):
         native = parse_native_review_stdout(output)
         if native["parseable"]:
             parsed = native

@@ -235,6 +235,19 @@ def _refused_extraction(missing_field: str, warning: str) -> Dict[str, Any]:
     }
 
 
+def starts_like_json(output: str) -> bool:
+    """True when the output opens with '{', alone or after one opening code fence.
+
+    Such output is a JSON review even when it does not parse. The text parser
+    must not get it: a string in it can quote a 'Verdict: pass' line.
+    """
+    before, brace, _ = output.partition("{")
+    before = before.strip()
+    if before.startswith(("```", "~~~")):
+        before = before.partition("\n")[2]  # drop the fence line
+    return bool(brace) and not before.strip()
+
+
 def normalize_verdict(verdict: Any) -> Optional[str]:
     """Lowercase a verdict and strip surrounding quotes and punctuation.
 
