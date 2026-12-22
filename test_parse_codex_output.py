@@ -211,7 +211,7 @@ class TestJsonExtraction:
             "findings": [],
             "meta": {"verdict": "approve"},
         })
-        result = parse_codex_review(f"Review:\n{nested}\nDone.")
+        result = parse_codex_review(f"```json\n{nested}\n```\n")
         assert result["parse_path"] == "json_extracted"
         assert result["schema_valid"] is True
         assert result["verdict"] == "approve"

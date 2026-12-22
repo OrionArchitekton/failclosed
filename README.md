@@ -26,17 +26,20 @@ failclosed runs an LLM reviewer and then refuses to trust its verdict. The
 reviewer output passes through a hardened parser, and a gate **refuses to report
 `MERGE_READY`** when the output is:
 
-- unparseable,
+- unparseable (output that opens with `{` and is not valid JSON is not retried
+  as text),
 - schema-invalid (a required field is missing; a null, blank, or non-string
   verdict counts as missing, `findings` must be a list of objects, and a
   finding severity must be `critical`, `high`, `medium`, `low`, or the
   P-level `P0` to `P3`),
 - self-contradictory (a `fix` or `needs-attention` verdict with no finding
   citing a file, including one with an empty findings list), or
-- ambiguous (more than one verdict object, a verdict object behind other
+- ambiguous (a JSON approval with any other text around it, a JSON object that
+  repeats a key, more than one verdict object, a verdict object behind other
   JSON, a verdict object next to a text verdict line or any bracketed finding
-  marker, an unknown severity included, or more than one `Verdict:` line in
-  the output, such as a verdict quoted from a file under review ahead of the
+  marker, an unknown severity included, a text approval next to a bracketed
+  marker line that was not read as a finding, or more than one `Verdict:` line
+  in the output, such as a verdict quoted from a file under review ahead of the
   reviewer's own).
 
 It also refuses `MERGE_READY` unless every review ends in a known approving
@@ -76,14 +79,50 @@ It runs one path, with no advisory fallback:
 The reviewer is a command, not a vendor. `reviewer_command` receives the review
 prompt on **stdin** and returns the reviewer output on **stdout**, exiting 0
 when the review completed. A non-zero exit blocks the merge whatever the output
-says. The parser accepts structured JSON, JSON embedded in prose (exactly one
-verdict object, the first JSON object, with no text verdict or finding markers
-beside it), or rendered native text (at most one `Verdict:` line), so
-any command that honors the contract works:
+says. The parser accepts one JSON object as the whole output, or rendered native
+text (at most one `Verdict:` line, and findings as `- [high] path:line title` at
+the start of a line), so any command that honors the contract works:
 
 ```toml
 reviewer_command = "codex exec --json -"
 ```
+
+A JSON approval (`pass` or `approve`) counts only when it is the whole answer.
+Whitespace around it is fine, and so is one code fence that holds only that
+object. The fence is three backticks, bare or directly followed by `json`; a
+tilde fence, a space before `json`, or any other label is refused. With any other
+text around it the approval is refused as a `parse_error`: it may be a string
+quoted from the code under review, and the gate does not read the prose to find
+out. A verdict object that does not approve is still read out of prose (exactly
+one verdict object, the first JSON object, with no text verdict or finding
+markers beside it), because it blocks anyway.
+
+The built-in prompt asks for a verdict and findings, not for JSON. If your
+reviewer answers in JSON with a sentence around it, add the instruction yourself
+with a small wrapper command:
+
+```sh
+#!/bin/sh
+# Add one instruction to the review prompt, then run the real reviewer.
+{
+  cat
+  echo
+  echo 'Answer with one JSON object and nothing else, in this shape:'
+  echo '{"verdict": "pass" or "fix", "findings": [{"severity": "critical, high, medium or low", "file": "path", "line_start": 1, "title": "...", "body": "..."}]}'
+  echo 'Use an empty findings list when there is nothing to report.'
+} | your-reviewer
+```
+
+```toml
+reviewer_command = "/path/to/json-review.sh"
+```
+
+Make it executable and use an absolute path outside the repository under review,
+because the command runs inside that repository. The reviewer comes last in the
+pipe, so its exit code still reaches the gate. A model can ignore the
+instruction; if it still puts text around its JSON approval, the approval is
+refused again. Do not cut the JSON out of the prose in the wrapper: that throws
+away the text this check exists for.
 
 The product is not the reviewer. The product is the gate that distrusts it.
 
@@ -132,9 +171,33 @@ is required to run.
 | Status | Meaning |
 |---|---|
 | `MERGE_READY` | Every required phase succeeded, each review's verdict is `pass` or `approve`, and no fixes or threads remain. |
-| `FINDINGS_REMAIN` | Fixes outstanding, a review verdict that is not an approval, or a required phase failed, was skipped, or did not report (fail-closed). |
+| `FINDINGS_REMAIN` | Fixes outstanding, a review verdict that is not an approval, a review refused as `parse_error` (a JSON approval with other text around it included), or a required phase failed, was skipped, or did not report (fail-closed). |
 | `THREADS_UNRESOLVED` | Bot review threads still open. |
 | `BOTS_PENDING` | Push too recent for bots to have landed (non-blocking mode). |
+
+## Known limits
+
+The gate checks the form of a review, not whether the review is right. These are
+the limits known today; there may be others.
+
+- **Prose in a text review is not read.** A text review normally has prose
+  around its verdict line, so a review that reports a problem in plain words and
+  also contains one `Verdict: pass` line, for example quoted from a file under
+  review, still counts as an approval.
+- **Only the verdict and the findings of a JSON approval are read.** A `pass`
+  that reports a problem in its summary, in an extra key such as `blockers`, or
+  in a second verdict nested inside it still counts as an approval. So does one
+  whose finding below `fix_threshold` describes a serious problem in words.
+- **A verdict or finding in any other form than the documented ones is not
+  seen.** Beside a `Verdict: pass` line, a numbered `1. [critical] ...`, a
+  `Final verdict: fix`, a full-width colon, or a YAML list of findings does not
+  stop the approval. Broken JSON that does not open the output, such as one
+  behind a sentence, is read as text too.
+
+Some good reviews are refused as well. A line that opens with a bracketed word,
+such as `- [x] tests ran` or a Markdown link, blocks a text approval, and so does
+a JSON object quoted anywhere in the text or a code block starting with `{` at
+the top of it.
 
 ## Three-way fix proof
 

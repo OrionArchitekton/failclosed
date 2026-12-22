@@ -51,23 +51,47 @@ def parse_codex_review(output: str) -> Dict[str, Any]:
     if not output or not output.strip():
         return _unparseable_result(["empty output"])
 
-    # Strict JSON: companion emits a single JSON object.
-    strict = _try_parse_strict_json(output)
-    if strict is not None:
-        return strict
+    try:
+        # Strict JSON: companion emits a single JSON object.
+        strict = _try_parse_strict_json(output)
+        if strict is not None:
+            return strict
 
-    # JSON extracted from surrounding text (less ideal; companion-emit drift).
-    extracted = _try_extract_json(output)
-    if extracted is not None:
-        return extracted
+        # JSON extracted from surrounding text (less ideal; companion-emit drift).
+        extracted = _try_extract_json(output)
+        if extracted is not None:
+            return extracted
+    except _RepeatedKeyError as exc:
+        return _refused_extraction(
+            "unique_keys",
+            f"a JSON object repeats the key {exc.args[0]!r}; refusing to pick a value",
+        )
 
     return _unparseable_result(["no parseable JSON object found"])
+
+
+class _RepeatedKeyError(Exception):
+    """A JSON object repeats a key. Not a ValueError, so no JSON fallback eats it."""
+
+
+def _unique_keys(pairs: List[tuple]) -> dict:
+    """object_pairs_hook that refuses a repeated key at any depth.
+
+    json keeps the last value, so a later "pass" would silently replace a
+    "fix" and its findings.
+    """
+    data: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise _RepeatedKeyError(key)
+        data[key] = value
+    return data
 
 
 def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
     """Try to parse the entire output as a single JSON object."""
     try:
-        data = json.loads(output.strip())
+        data = json.loads(output.strip(), object_pairs_hook=_unique_keys)
     except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -75,7 +99,7 @@ def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
     return _validate_and_finalize(data, parse_path="strict_json")
 
 
-_JSON_DECODER = json.JSONDecoder()
+_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)
 
 
 def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
@@ -92,7 +116,9 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
     later one would let a planted approval win behind any other JSON. And a
     verdict object next to a text verdict line or finding markers outside
     the objects is refused too: two verdicts in two formats.
-    Otherwise the first object is validated, as before. Signals
+    Otherwise the first object is validated, as before. An approving verdict
+    is then refused unless a lone code fence is all the text around it. A
+    verdict that does not approve is kept, because it blocks anyway. Signals
     companion-emit drift via parse_warnings.
     """
     objects: List[dict] = []
@@ -145,10 +171,33 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
         )
 
     result = _validate_and_finalize(objects[0], parse_path="json_extracted")
+    if (
+        result["schema_valid"]
+        and normalize_verdict(result["verdict"]) in APPROVING_VERDICTS
+        and not _is_lone_code_fence(outside)
+    ):
+        # An approval is trusted only as the whole answer. Beside other text
+        # it may be a quote from the code under review, with the reviewer's
+        # own objection in plain words next to it.
+        return _refused_extraction(
+            "approval_is_whole_output",
+            "a JSON approval with other text around it; refusing it. The "
+            "reviewer must return only the JSON object",
+        )
     result["parse_warnings"].append(
         "JSON extracted from surrounding text; companion should emit strict JSON"
     )
     return result
+
+
+def _is_lone_code_fence(outside: List[str]) -> bool:
+    """True when one code fence, bare or marked json, is all the text there is.
+
+    `outside` holds the text before, between, and after the JSON objects, so
+    two entries mean one object.
+    """
+    around = [text.strip().lower() for text in outside]
+    return around in (["```", "```"], ["```json", "```"])
 
 
 # A text-format finding marker on a line start, bulleted or not, with any
@@ -184,6 +233,19 @@ def _refused_extraction(missing_field: str, warning: str) -> Dict[str, Any]:
         "missing_fields": [missing_field],
         "parse_warnings": [warning],
     }
+
+
+def starts_like_json(output: str) -> bool:
+    """True when the output opens with '{', alone or after one opening code fence.
+
+    Such output is a JSON review even when it does not parse. The text parser
+    must not get it: a string in it can quote a 'Verdict: pass' line.
+    """
+    before, brace, _ = output.partition("{")
+    before = before.strip()
+    if before.startswith(("```", "~~~")):
+        before = before.partition("\n")[2]  # drop the fence line
+    return bool(brace) and not before.strip()
 
 
 def normalize_verdict(verdict: Any) -> Optional[str]:
@@ -300,7 +362,9 @@ def _unparseable_result(parse_warnings: List[str]) -> Dict[str, Any]:
 # codex.stdout — runAppServerReview does NOT enforce an outputSchema).
 # ---------------------------------------------------------------------------
 
-_VERDICT_RE = re.compile(r"(?im)^verdict\s*:[ \t]*(.+?)[ \t]*$")
+# Both sides of the colon stay on one line, as in the count below: a verdict
+# split over two lines would be read here but not counted there.
+_VERDICT_RE = re.compile(r"(?im)^verdict[ \t]*:[ \t]*(.+?)[ \t]*$")
 # Any line that looks like a verdict header, decorated or not ('Verdict:',
 # '**Verdict**:', '## Verdict:', '> Verdict:'). Used only to count candidate
 # verdict lines; more than one is refused rather than first-wins.
@@ -499,6 +563,18 @@ def parse_native_review_stdout(stdout: str) -> Dict[str, Any]:
         )
         schema_valid = False
         missing_fields.append("findings_with_file")
+
+    # Step 3: an approval beside a bracketed marker line that did not become a
+    # finding ('- [blocker] ...', an indented '- [critical] ...') is not clean:
+    # the reviewer listed something this parser did not read. Every finding
+    # above comes from one such line, so a surplus of lines means one was missed.
+    unread = len(_TEXT_FINDING_EVIDENCE_RE.findall(stdout)) - len(findings)
+    if normalize_verdict(verdict) in APPROVING_VERDICTS and unread > 0:
+        parse_warnings.append(
+            f"verdict={verdict!r} beside {unread} bracketed marker line(s) not read as a finding"
+        )
+        schema_valid = False
+        missing_fields.append("all_markers_read")
 
     return {
         "verdict": verdict,
