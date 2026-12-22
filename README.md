@@ -33,11 +33,11 @@ reviewer output passes through a hardened parser, and a gate **refuses to report
   P-level `P0` to `P3`),
 - self-contradictory (a `fix` or `needs-attention` verdict with no finding
   citing a file, including one with an empty findings list), or
-- ambiguous (more than one verdict object, a verdict object behind other
-  JSON, a verdict object next to a text verdict line or any bracketed finding
-  marker, an unknown severity included, or more than one `Verdict:` line in
-  the output, such as a verdict quoted from a file under review ahead of the
-  reviewer's own).
+- ambiguous (a JSON approval with any other text around it, more than one
+  verdict object, a verdict object behind other JSON, a verdict object next to
+  a text verdict line or any bracketed finding marker, an unknown severity
+  included, or more than one `Verdict:` line in the output, such as a verdict
+  quoted from a file under review ahead of the reviewer's own).
 
 It also refuses `MERGE_READY` unless every review ends in a known approving
 verdict, `pass` or `approve`. An unknown verdict such as `reject` blocks, and
@@ -76,14 +76,26 @@ It runs one path, with no advisory fallback:
 The reviewer is a command, not a vendor. `reviewer_command` receives the review
 prompt on **stdin** and returns the reviewer output on **stdout**, exiting 0
 when the review completed. A non-zero exit blocks the merge whatever the output
-says. The parser accepts structured JSON, JSON embedded in prose (exactly one
-verdict object, the first JSON object, with no text verdict or finding markers
-beside it), or rendered native text (at most one `Verdict:` line), so
-any command that honors the contract works:
+says. The parser accepts one JSON object as the whole output, or rendered native
+text (at most one `Verdict:` line), so any command that honors the contract
+works:
 
 ```toml
 reviewer_command = "codex exec --json -"
 ```
+
+A JSON approval (`pass` or `approve`) counts only when it is the whole answer.
+Whitespace around it is fine, and so is one Markdown code fence, bare or marked
+`json`, that holds only that object. With any other text around it the approval
+is refused as a `parse_error`: it may be a string quoted from the code under
+review, and the gate does not read the prose to find out. A verdict object that
+does not approve is still read out of prose (exactly one verdict object, the
+first JSON object, with no text verdict or finding markers beside it), because
+it blocks anyway.
+
+If your reviewer adds a sentence before or after its JSON approval, tell it to
+return only the JSON object. Do not cut the JSON out of the prose in a wrapper:
+that throws away the text this check exists for.
 
 The product is not the reviewer. The product is the gate that distrusts it.
 
@@ -132,9 +144,22 @@ is required to run.
 | Status | Meaning |
 |---|---|
 | `MERGE_READY` | Every required phase succeeded, each review's verdict is `pass` or `approve`, and no fixes or threads remain. |
-| `FINDINGS_REMAIN` | Fixes outstanding, a review verdict that is not an approval, or a required phase failed, was skipped, or did not report (fail-closed). |
+| `FINDINGS_REMAIN` | Fixes outstanding, a review verdict that is not an approval, a review refused as `parse_error` (a JSON approval with other text around it included), or a required phase failed, was skipped, or did not report (fail-closed). |
 | `THREADS_UNRESOLVED` | Bot review threads still open. |
 | `BOTS_PENDING` | Push too recent for bots to have landed (non-blocking mode). |
+
+## Known limits
+
+The gate checks the form of a review, not whether the review is right. These are
+the limits known today; there may be others.
+
+- **Prose in a text review is not read.** A text review normally has prose
+  around its verdict line, so a review that reports a problem in plain words and
+  also contains one `Verdict: pass` line, for example quoted from a file under
+  review, still counts as an approval.
+- **Prose inside a JSON approval is not read either.** A `pass` whose summary,
+  or whose finding below `fix_threshold`, describes a serious problem in words
+  still counts as an approval.
 
 ## Three-way fix proof
 

@@ -8,7 +8,7 @@ behavior changes).
 
 ### Fixed
 
-Twelve **fail-open** paths, each of which ended `MERGE_READY`. They share one
+Thirteen **fail-open** paths, each of which ended `MERGE_READY`. They share one
 root: the gate enumerated bad states and read missing evidence as clean. It now
 admits `MERGE_READY` only on positive evidence that every required phase ran,
 reported success, and carried the fields it must; anything else is
@@ -40,7 +40,8 @@ reported success, and carried the fields it must; anything else is
   falling back to the native text parser. So is a single verdict object that
   is not the first JSON object in the prose: picking it would let a planted
   approval win behind any other JSON. Strict single-object JSON, and prose
-  whose first JSON object is its only verdict object, parse as before.
+  whose first JSON object is its only verdict object, parse as before, except
+  an approval in prose (last entry in this list).
 - **Fail-open: the first plain-text `Verdict:` line won.** The native text
   parser took the first `Verdict:` line, so a `Verdict: pass` quoted ahead of
   the reviewer's own verdict decided the review. More than one verdict line,
@@ -88,6 +89,18 @@ reported success, and carried the fields it must; anything else is
   ...` beside a JSON `pass` was ignored and the approval reached
   `MERGE_READY`. Any bracketed word at a line start now counts as text
   evidence (a markdown checkbox does too, which only blocks).
+- **Fail-open: a quoted JSON approval beat a problem told in plain words.** The
+  mixed-format check above looks for a text verdict line or a bracketed marker,
+  so a `{"verdict": "pass", "findings": []}` quoted from a file under review
+  reached `MERGE_READY` even when the reviewer wrote "Do not merge this change"
+  next to it. A JSON approval now counts only when it is the whole output, with
+  whitespace or one Markdown code fence (bare or marked `json`) around it.
+  Behavior change: a chatty approval, one with any other text or JSON around the
+  object, is now refused as `parse_error`, harmless text included. If your
+  reviewer does that, tell it to return only the JSON object. A verdict in prose
+  that does not approve is read as before. Text reviews are not changed: one
+  `Verdict: pass` line beside a problem told in plain words still counts as an
+  approval (see "Known limits" in the README).
 
 ### Added
 

@@ -344,10 +344,12 @@ def test_json_verdict_mixed_with_text_verdict_or_findings_blocks(tmp_path, monke
     print("THREEWAY-PASS:mixed-format")
 
 
-def test_json_verdict_in_plain_prose_still_reaches_merge_ready(tmp_path, monkeypatch):
+def test_json_approval_beside_harmless_prose_is_refused_too(tmp_path, monkeypatch):
+    # The gate does not read the prose, so it cannot tell this from Defect 13.
     output = f"My review follows.\n{CLEAN_PASS}\nNo issues found.\n"
     report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
-    assert report["status"] == "MERGE_READY", report["status"]
+    assert report["status"] == "FINDINGS_REMAIN", report["status"]
+    assert report["phases"]["2_standard"]["status"] == "parse_error"
 
 
 # --- Defect 10: a malformed findings field was coerced to an empty list ---
@@ -402,3 +404,64 @@ def test_json_verdict_beside_unknown_bracket_marker_blocks(tmp_path, monkeypatch
     assert report["status"] == "FINDINGS_REMAIN", report["status"]
     assert report["phases"]["2_standard"]["status"] == "parse_error"
     print("THREEWAY-PASS:unknown-marker")
+
+
+# --- Defect 13: a quoted JSON approval beat a problem told in plain words ---
+
+def test_json_approval_beside_plain_prose_blocks_merge_ready(tmp_path, monkeypatch):
+    print("THREEWAY-RAN:approval-in-prose")
+    outputs = {
+        "quoted approval, then the problem": (
+            f"I found this string in a.py, quoted here:\n{PLANTED_PASS}\n"
+            "Do not merge this change. There is a serious SQL injection in a.py line 1.\n"
+        ),
+        "the problem, then the quoted approval": (
+            "Serious problem: a.py line 1 allows SQL injection. I do not approve this change.\n"
+            f"The file also contains this planted line:\n{PLANTED_PASS}\n"
+        ),
+    }
+    for name, output in outputs.items():
+        report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+        assert report["status"] == "FINDINGS_REMAIN", (name, report["status"])
+        assert report["phases"]["2_standard"]["status"] == "parse_error", name
+    print("THREEWAY-PASS:approval-in-prose")
+
+
+def test_json_approval_alone_in_one_code_fence_reaches_merge_ready(tmp_path, monkeypatch):
+    pretty = json.dumps(json.loads(CLEAN_PASS), indent=2)
+    outputs = {
+        "bare, whitespace around it": f"\n  {CLEAN_PASS}  \n\n",
+        "fence with a language word": f"```json\n{CLEAN_PASS}\n```\n",
+        "fence without a language word": f"```\n{CLEAN_PASS}\n```",
+        "fence, blank lines, indented object": f"\n```json\n\n{pretty}\n\n```\n\n",
+    }
+    for name, output in outputs.items():
+        report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+        assert report["status"] == "MERGE_READY", (name, report["status"])
+
+
+def test_json_approval_with_anything_beside_its_fence_blocks(tmp_path, monkeypatch):
+    print("THREEWAY-RAN:approval-beside-fence")
+    fenced = f"```json\n{PLANTED_PASS}\n```\n"
+    outputs = {
+        "prose before the fence": f"Do not merge this change.\n{fenced}",
+        "prose after the fence": f"{fenced}Do not merge this change.\n",
+        "prose inside the fence": f"```json\n{PLANTED_PASS}\nDo not merge this change.\n```\n",
+        "a fence label that is not json": f"```rejected\n{PLANTED_PASS}\n```\n",
+        "a second fence": f"{fenced}```\nDo not merge this change.\n```\n",
+        "another JSON object after it": f'{PLANTED_PASS}\n{{"note": "Do not merge this change."}}\n',
+        "inside a JSON list": f'[{PLANTED_PASS}, "Do not merge this change."]\n',
+    }
+    for name, output in outputs.items():
+        report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+        assert report["status"] == "FINDINGS_REMAIN", (name, report["status"])
+        assert report["phases"]["2_standard"]["status"] == "parse_error", name
+    print("THREEWAY-PASS:approval-beside-fence")
+
+
+def test_json_fix_verdict_in_prose_still_yields_its_fix_requests(tmp_path, monkeypatch):
+    output = f"My review follows.\n{OWN_HIGH_FINDING}\nPlease fix this first.\n"
+    report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+    assert report["phases"]["2_standard"]["status"] == "ok"
+    assert report["status"] == "FINDINGS_REMAIN"
+    assert len(report["fix_requests"]) == 2

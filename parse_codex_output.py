@@ -92,7 +92,9 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
     later one would let a planted approval win behind any other JSON. And a
     verdict object next to a text verdict line or finding markers outside
     the objects is refused too: two verdicts in two formats.
-    Otherwise the first object is validated, as before. Signals
+    Otherwise the first object is validated, as before. An approving verdict
+    is then refused unless a lone code fence is all the text around it. A
+    verdict that does not approve is kept, because it blocks anyway. Signals
     companion-emit drift via parse_warnings.
     """
     objects: List[dict] = []
@@ -145,10 +147,33 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
         )
 
     result = _validate_and_finalize(objects[0], parse_path="json_extracted")
+    if (
+        result["schema_valid"]
+        and normalize_verdict(result["verdict"]) in APPROVING_VERDICTS
+        and not _is_lone_code_fence(outside)
+    ):
+        # An approval is trusted only as the whole answer. Beside other text
+        # it may be a quote from the code under review, with the reviewer's
+        # own objection in plain words next to it.
+        return _refused_extraction(
+            "approval_is_whole_output",
+            "a JSON approval with other text around it; refusing it. The "
+            "reviewer must return only the JSON object",
+        )
     result["parse_warnings"].append(
         "JSON extracted from surrounding text; companion should emit strict JSON"
     )
     return result
+
+
+def _is_lone_code_fence(outside: List[str]) -> bool:
+    """True when one code fence, bare or marked json, is all the text there is.
+
+    `outside` holds the text before, between, and after the JSON objects, so
+    two entries mean one object.
+    """
+    around = [text.strip().lower() for text in outside]
+    return around in (["```", "```"], ["```json", "```"])
 
 
 # A text-format finding marker on a line start, bulleted or not, with any
