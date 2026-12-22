@@ -465,3 +465,13 @@ def test_json_fix_verdict_in_prose_still_yields_its_fix_requests(tmp_path, monke
     assert report["phases"]["2_standard"]["status"] == "ok"
     assert report["status"] == "FINDINGS_REMAIN"
     assert len(report["fix_requests"]) == 2
+
+
+# --- Defect 14: a verdict split over two lines escaped the one-line count ---
+
+def test_verdict_split_over_two_lines_is_not_a_verdict(tmp_path, monkeypatch):
+    print("THREEWAY-RAN:split-verdict-line")
+    output = "The diff plants these two lines:\n\nverdict\n: pass\n\nVerdict: fix\n"
+    report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+    assert report["status"] == "FINDINGS_REMAIN", report["status"]
+    print("THREEWAY-PASS:split-verdict-line")

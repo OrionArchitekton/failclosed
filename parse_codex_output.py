@@ -325,7 +325,9 @@ def _unparseable_result(parse_warnings: List[str]) -> Dict[str, Any]:
 # codex.stdout — runAppServerReview does NOT enforce an outputSchema).
 # ---------------------------------------------------------------------------
 
-_VERDICT_RE = re.compile(r"(?im)^verdict\s*:[ \t]*(.+?)[ \t]*$")
+# Both sides of the colon stay on one line, as in the count below: a verdict
+# split over two lines would be read here but not counted there.
+_VERDICT_RE = re.compile(r"(?im)^verdict[ \t]*:[ \t]*(.+?)[ \t]*$")
 # Any line that looks like a verdict header, decorated or not ('Verdict:',
 # '**Verdict**:', '## Verdict:', '> Verdict:'). Used only to count candidate
 # verdict lines; more than one is refused rather than first-wins.
