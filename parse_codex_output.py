@@ -51,23 +51,47 @@ def parse_codex_review(output: str) -> Dict[str, Any]:
     if not output or not output.strip():
         return _unparseable_result(["empty output"])
 
-    # Strict JSON: companion emits a single JSON object.
-    strict = _try_parse_strict_json(output)
-    if strict is not None:
-        return strict
+    try:
+        # Strict JSON: companion emits a single JSON object.
+        strict = _try_parse_strict_json(output)
+        if strict is not None:
+            return strict
 
-    # JSON extracted from surrounding text (less ideal; companion-emit drift).
-    extracted = _try_extract_json(output)
-    if extracted is not None:
-        return extracted
+        # JSON extracted from surrounding text (less ideal; companion-emit drift).
+        extracted = _try_extract_json(output)
+        if extracted is not None:
+            return extracted
+    except _RepeatedKeyError as exc:
+        return _refused_extraction(
+            "unique_keys",
+            f"a JSON object repeats the key {exc.args[0]!r}; refusing to pick a value",
+        )
 
     return _unparseable_result(["no parseable JSON object found"])
+
+
+class _RepeatedKeyError(Exception):
+    """A JSON object repeats a key. Not a ValueError, so no JSON fallback eats it."""
+
+
+def _unique_keys(pairs: List[tuple]) -> dict:
+    """object_pairs_hook that refuses a repeated key at any depth.
+
+    json keeps the last value, so a later "pass" would silently replace a
+    "fix" and its findings.
+    """
+    data: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise _RepeatedKeyError(key)
+        data[key] = value
+    return data
 
 
 def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
     """Try to parse the entire output as a single JSON object."""
     try:
-        data = json.loads(output.strip())
+        data = json.loads(output.strip(), object_pairs_hook=_unique_keys)
     except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -75,7 +99,7 @@ def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
     return _validate_and_finalize(data, parse_path="strict_json")
 
 
-_JSON_DECODER = json.JSONDecoder()
+_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)
 
 
 def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:

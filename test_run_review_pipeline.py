@@ -475,3 +475,26 @@ def test_verdict_split_over_two_lines_is_not_a_verdict(tmp_path, monkeypatch):
     report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
     assert report["status"] == "FINDINGS_REMAIN", report["status"]
     print("THREEWAY-PASS:split-verdict-line")
+
+
+# --- Defect 15: a repeated JSON key replaced the first value ---
+
+def test_repeated_key_in_a_json_review_blocks_merge_ready(tmp_path, monkeypatch):
+    print("THREEWAY-RAN:repeated-json-key")
+    critical = '{"severity": "critical", "file": "a.py", "title": "t"}'
+    fix_then_pass = (
+        f'{{"verdict": "fix", "findings": [{critical}], "verdict": "pass", "findings": []}}'
+    )
+    outputs = {
+        "fix with a finding, then pass": fix_then_pass,
+        "the same in a code fence": f"```json\n{fix_then_pass}\n```\n",
+        "severity inside a finding": (
+            '{"verdict": "pass", "findings": [{"severity": "critical", '
+            '"severity": "low", "file": "a.py", "title": "t"}]}'
+        ),
+    }
+    for name, output in outputs.items():
+        report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+        assert report["status"] == "FINDINGS_REMAIN", (name, report["status"])
+        assert report["phases"]["2_standard"]["status"] == "parse_error", name
+    print("THREEWAY-PASS:repeated-json-key")
