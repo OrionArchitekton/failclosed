@@ -523,3 +523,28 @@ def test_broken_json_review_never_reaches_the_text_parser(tmp_path, monkeypatch)
         assert report["status"] == "FINDINGS_REMAIN", (name, report["status"])
         assert report["phases"]["2_standard"]["status"] == "parse_error", name
     print("THREEWAY-PASS:broken-json-review")
+
+
+# --- Defect 17: a text approval beside a finding marker the parser skipped ---
+
+def test_text_approval_beside_an_unread_marker_blocks(tmp_path, monkeypatch):
+    print("THREEWAY-RAN:unread-marker")
+    read = "- [low] a.py:3 Rename tmp\n"
+    outputs = {
+        "unknown severity": "Verdict: pass\n\n- [blocker] a.py:12 token check removed\n",
+        "indented": "Verdict: pass\n\nFindings:\n  - [critical] a.py:12 token check removed\n",
+        "bold": "Verdict: pass\n\n- **[critical]** a.py:12 token check removed\n",
+        "beside one that was read": f"Verdict: pass\n\n{read}  - [critical] a.py:12 token check removed\n",
+        "a checkbox, accepted cost": "Verdict: pass\n\n- [x] tests ran\n",
+    }
+    for name, output in outputs.items():
+        report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+        assert report["status"] == "FINDINGS_REMAIN", (name, report["status"])
+        assert report["phases"]["2_standard"]["status"] == "parse_error", name
+    print("THREEWAY-PASS:unread-marker")
+
+
+def test_text_approval_beside_read_low_markers_still_merge_ready(tmp_path, monkeypatch):
+    output = "Verdict: pass\n\n- [low] a.py:3 Rename tmp\n* [P3] b.py:4 Typo\n"
+    report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+    assert report["status"] == "MERGE_READY", report["status"]

@@ -564,6 +564,18 @@ def parse_native_review_stdout(stdout: str) -> Dict[str, Any]:
         schema_valid = False
         missing_fields.append("findings_with_file")
 
+    # Step 3: an approval beside a bracketed marker line that did not become a
+    # finding ('- [blocker] ...', an indented '- [critical] ...') is not clean:
+    # the reviewer listed something this parser did not read. Every finding
+    # above comes from one such line, so a surplus of lines means one was missed.
+    unread = len(_TEXT_FINDING_EVIDENCE_RE.findall(stdout)) - len(findings)
+    if normalize_verdict(verdict) in APPROVING_VERDICTS and unread > 0:
+        parse_warnings.append(
+            f"verdict={verdict!r} beside {unread} bracketed marker line(s) not read as a finding"
+        )
+        schema_valid = False
+        missing_fields.append("all_markers_read")
+
     return {
         "verdict": verdict,
         "findings": findings,
