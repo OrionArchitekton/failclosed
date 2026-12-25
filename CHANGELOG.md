@@ -132,13 +132,15 @@ reported success, and carried the fields it must; anything else is
   created or that is on another commit after the pass. A worktree of yours is no
   longer used, and uncommitted edits are not part of the review.
   The reviewer was not told the base either, so for a pull request into a release
-  branch it could compare with the trunk and miss changes. Both passes now get the
-  base branch of the pull request and its commit on `origin`, and the report names
-  them (`base`, `base_sha`). No open pull request, more than one for the branch
-  name, or no base blocks. Without exactly one pull request no thread is answered
-  either; that used to happen in the one of whatever branch was checked out. Git
-  replacement refs, which can show other files under the same commit id, are
-  switched off for the review.
+  branch it could compare with the trunk and miss changes. And the pull request
+  was the first one that `gh` listed for the branch name, which could be one from a
+  fork or one about another commit. Now it is the open one whose head is the
+  reviewed commit: without exactly one the gate stays closed, and no thread of any
+  pull request is read or answered. Both passes get the base commit that GitHub
+  names for it, and the report names it too (`base`, `base_sha`). An empty change
+  and one without a common history with the base block. So does a pull request that
+  is closed, pushed to or retargeted during the review. Git replacement refs, which
+  can show other files under the same commit id, are switched off for the review.
 
 Two more defects, neither of which ever ended `MERGE_READY`:
 
@@ -166,6 +168,10 @@ Two more defects, neither of which ever ended `MERGE_READY`:
   `parse_error`. They used to pass into the report, which was then not valid JSON.
 - The review prompt names the commit, its branch, the base and the `git diff`
   command that shows the change.
+- `gh` 2.63 or later is required, for the base commit of a pull request.
+- The tool waits for the review bots before it looks up the pull request, so that
+  GitHub has time to show the push there.
+- What the tool fetches moves no branch, tag or `FETCH_HEAD` of your clone.
 
 ### Added
 

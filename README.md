@@ -180,8 +180,8 @@ The product is not the reviewer. The product is the gate that distrusts it.
 
 > **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Get this merge-admission gate by cloning `https://github.com/OrionArchitekton/failclosed` (`git clone`), then run it from the clone with `python run_review_pipeline.py --context ctx.json --json` as shown below. Installable packaging is not supported yet.
 
-Requires Python 3.9+, the `gh` CLI (authenticated) and, for the default reviewer,
-the Codex CLI. Reviewer overrides via `failclosed.toml` require Python 3.11+.
+Requires Python 3.9+, the `gh` CLI 2.63 or later (authenticated) and, for the
+default reviewer, the Codex CLI. Reviewer overrides via `failclosed.toml` require Python 3.11+.
 
 ```bash
 git clone https://github.com/OrionArchitekton/failclosed
@@ -210,12 +210,16 @@ missing from the context, still unknown after one `git fetch` of the branch, or
 cannot be checked out, or if the reviewer leaves it, the pass is an error and
 the gate stays closed. The report names the full commit in `sha`.
 
-Both passes compare it with the base branch of the open pull request, as `origin`
-has it when the run starts; the report names that branch in `base` and its commit
-in `base_sha`. Without an open pull request or its base there is no approval, and
-neither is there with more than one open pull request for the branch name, a
-fork's branch included. An approval holds for this base only: a pull request that
-gets another base needs a new run.
+The pull request is the open one from `branch` whose head is that commit. Without
+exactly one there is no approval, and no bot thread is read or answered. Both
+passes compare the commit with the base commit that GitHub names for this pull
+request, and a change that is empty or has no common history with it is not
+approved. Before `MERGE_READY` the tool looks once more: the pull request must
+still be open, with the same head and the same base branch.
+
+The approval holds for `base_sha`, the base commit in the report. The base branch
+may move on during and after the review; what others merge there in the meantime
+is not part of it. A pull request that gets another base branch needs a new run.
 
 ## Wiring it in
 
@@ -260,14 +264,15 @@ the limits known today; there may be others.
   `Final verdict: fix`, a full-width colon, or a YAML list of findings does not
   stop the approval. Broken JSON that does not open the output, such as one
   behind a sentence, is read as text too.
-- **The base is read from the remote `origin`.** In a clone whose `origin` is your
-  fork, that is the fork's copy of the base branch, which can differ from the one
-  the pull request goes into.
+- **The base commit is the one that GitHub names.** That can be an older commit of
+  the base branch. If the branch was rewritten since (a force push), commits that
+  it no longer has can be missing from the comparison.
 
-Some good reviews are refused as well. A line that opens with a bracketed word,
-such as `- [x] tests ran` or a Markdown link, blocks a text approval, and so does
-a JSON object quoted anywhere in the text or a code block starting with `{` at
-the top of it.
+Some good reviews are refused as well. A clone whose `origin` is your fork gets no
+approval unless it has the base commit: a missing one is fetched only from
+`origin`. A line that opens with a bracketed word, such as `- [x] tests ran` or a
+Markdown link, blocks a text approval, and so does a JSON object quoted anywhere
+in the text or a code block starting with `{` at the top of it.
 
 ## Three-way fix proof
 

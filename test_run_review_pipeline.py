@@ -58,8 +58,9 @@ def _offline(tmp_path, monkeypatch, reviewer_command, threads_error=None, **over
     )
     config.update(overrides)
     monkeypatch.setattr(rrp, "load_config", lambda config_path=None: config)
-    monkeypatch.setattr(rrp, "resolve_pr", lambda repo_root, branch: (7, "main"))
-    monkeypatch.setattr(rrp, "_resolve_base", lambda repo_root, base: "def5678")
+    monkeypatch.setattr(rrp, "resolve_pr", lambda repo_root, branch, commit: {
+        "number": 7, "baseRefName": "main", "baseRefOid": "def5678", "headRefOid": commit})
+    monkeypatch.setattr(rrp, "_check_comparison", lambda repo_root, base_commit, commit: None)
     monkeypatch.setattr(rrp, "_resolve_commit", lambda repo_root, sha, branch: sha)
     monkeypatch.setattr(rrp, "_review_checkout", lambda repo_root, commit, worktree_dir: nullcontext(tmp_path))
 

@@ -46,7 +46,7 @@ import tempfile
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 
 # ---------------------------------------------------------------------------
 # Resolve sibling imports
@@ -166,32 +166,25 @@ def _reviewer_argv(reviewer_command: Any) -> list:
 # PR resolution
 # ---------------------------------------------------------------------------
 
-def resolve_pr(repo_root: str, branch: str) -> Tuple[Optional[int], Optional[str]]:
-    """Resolve the number and the base branch of a branch's open PR using gh CLI.
+def resolve_pr(repo_root: str, branch: str, commit: str) -> dict:
+    """The one open PR whose head is `commit`; RuntimeError without exactly one.
 
-    Uses `gh pr list --head <branch>` which works regardless of which branch
-    is currently checked out locally. RuntimeError for more than one open PR:
-    they can have different bases, and gh also lists a fork's branch of that name.
+    The branch name only narrows the search: a fork can have a branch of that
+    name, and after another push the PR is about another commit.
     """
-    prs = []
-    try:
-        result = subprocess.run(
-            ["gh", "pr", "list", "--head", branch, "--json", "number,baseRefName", "--limit", "2"],
-            capture_output=True,
-            text=True,
-            cwd=repo_root,
-        )
-        if result.returncode != 0:
-            print(f"[resolve_pr] gh pr list failed: {result.stderr.strip()}", file=sys.stderr)
-            return None, None
-        prs = json.loads(result.stdout)
-        if len(prs) == 1:
-            return int(prs[0]["number"]), prs[0]["baseRefName"]
-    except Exception as e:
-        print(f"[resolve_pr] Error: {e}", file=sys.stderr)
-    if len(prs) > 1:
-        raise RuntimeError("2 or more open pull requests for this branch")
-    return None, None
+    result = subprocess.run(
+        ["gh", "pr", "list", "--head", branch, "--limit", "100",
+         "--json", "number,baseRefName,baseRefOid,headRefOid"],
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"gh pr list failed: {result.stderr.strip()[-300:]}")
+    prs = [pr for pr in json.loads(result.stdout) if pr["headRefOid"] == commit]
+    if len(prs) != 1:
+        raise RuntimeError(f"{len(prs) or 'no'} open pull requests with the head commit {commit}")
+    return prs[0]
 
 
 # ---------------------------------------------------------------------------
@@ -215,16 +208,9 @@ def phase1_bot_threads(
     branch: str,
     config: dict,
     pr_number: Optional[int] = None,
-    skip_delay: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Phase 1: Resolve bot-authored review threads."""
-    bot_wait = config["bot_wait_seconds"]
-    if not skip_delay:
-        # Wait for bot reviews to land.
-        print(f"[phase1] Waiting {bot_wait}s for bot reviews to land...", file=sys.stderr)
-        time.sleep(bot_wait)
-
     print("[phase1] Fetching bot threads...", file=sys.stderr)
     try:
         result = resolve_bot_threads_run(
@@ -271,6 +257,12 @@ def _git(repo: str, *args: str) -> str:
     return result.stdout.strip()
 
 
+def _fetch(repo_root: str, what: str) -> None:
+    """Get `what` from origin. Adds objects only: no ref, tag or FETCH_HEAD changes."""
+    _git(repo_root, "fetch", "--quiet", "--no-tags", "--refmap=", "--no-write-fetch-head",
+         "origin", what)
+
+
 def _resolve_commit(repo_root: str, sha: Any, branch: str) -> str:
     """The full id of the commit that the context names; RuntimeError without one.
 
@@ -281,7 +273,7 @@ def _resolve_commit(repo_root: str, sha: Any, branch: str) -> str:
     for fetch in (False, True):
         with suppress(RuntimeError):
             if fetch:
-                _git(repo_root, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
+                _fetch(repo_root, f"refs/heads/{branch}")
             # Looks for objects only: a branch or tag can be named like a short id.
             found = _git(repo_root, "rev-parse", f"--disambiguate={sha}").split()
             commits = [x for x in found if _git(repo_root, "cat-file", "-t", x) == "commit"]
@@ -290,13 +282,14 @@ def _resolve_commit(repo_root: str, sha: Any, branch: str) -> str:
     raise RuntimeError(f"commit {sha} is unknown or ambiguous, also after a fetch of {branch}")
 
 
-def _resolve_base(repo_root: str, base: Optional[str]) -> str:
-    """The commit that the PR's base branch has on origin now; RuntimeError without one."""
-    if not base:
-        raise RuntimeError("no open pull request found, so there is no base to compare with")
-    ref = f"refs/remotes/origin/{base}"
-    _git(repo_root, "fetch", "--quiet", "origin", f"+refs/heads/{base}:{ref}")
-    return _git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _check_comparison(repo_root: str, base_commit: str, commit: str) -> None:
+    """RuntimeError unless `commit` adds a change to its base that git can show."""
+    try:
+        _git(repo_root, "cat-file", "-e", f"{base_commit}^{{commit}}")
+    except RuntimeError:
+        _fetch(repo_root, base_commit)
+    if not _git(repo_root, "diff", "--name-only", f"{base_commit}...{commit}"):
+        raise RuntimeError(f"nothing to review: {commit} adds no change to its base {base_commit}")
 
 
 @contextmanager
@@ -475,16 +468,26 @@ def phase2_review(
 
 def phase5_final_sweep(
     repo_root: str,
-    pr_number: Optional[int] = None,
+    branch: str,
+    commit: str,
+    pr: dict,
     dry_run: bool = False,
 ) -> dict:
-    """Phase 5: Final bot thread sweep after all fixes."""
+    """Phase 5: Final bot thread sweep after all fixes, then a last look at the PR.
+
+    An error unless `commit` is still the head of the same open PR into the same
+    base branch. The base branch itself may have moved on.
+    """
     print("[phase5] Running final bot thread sweep...", file=sys.stderr)
     try:
         result = resolve_bot_threads_run(
             repo_path=repo_root,
-            pr_number=pr_number,
+            pr_number=pr["number"],
         )
+        now = resolve_pr(repo_root, branch, commit)
+        if (now["number"], now["baseRefName"]) != (pr["number"], pr["baseRefName"]):
+            raise RuntimeError(
+                f"the pull request changed during the review: now #{now['number']} into {now['baseRefName']}")
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -590,39 +593,40 @@ def run_pipeline(
         # Enough time has elapsed (or no pushed_at) — proceed without sleeping.
         skip_delay = True
 
-    # The one commit that both passes read, the one base they compare it with, and
-    # what the report names. Without both there is no review: each phase is an error.
-    pr_number = base = commit = base_commit = no_review = None
+    if not skip_delay:
+        # Wait for bot reviews to land, and for GitHub to show the push in the PR.
+        print(f"[pipeline] Waiting {bot_wait}s for bot reviews to land...", file=sys.stderr)
+        time.sleep(bot_wait)
+
+    # The one commit that both passes read, and the one PR whose head it is: its
+    # base and its threads count. Without both there is no review, and each phase
+    # is an error.
+    pr: dict = {}
+    commit = no_review = None
     try:
-        # Resolve the PR from the branch (works even when canonical home is on a different branch)
-        pr_number, base = resolve_pr(repo_root, branch)
         commit = _resolve_commit(repo_root, sha, branch)
-        base_commit = _resolve_base(repo_root, base)
+        pr = resolve_pr(repo_root, branch, commit)
+        _check_comparison(repo_root, pr["baseRefOid"], commit)
     except Exception as e:
         no_review = {"status": "error", "error": str(e)}
-    if pr_number:
-        print(f"[pipeline] Resolved PR #{pr_number} for branch {branch}", file=sys.stderr)
-    else:
-        print(f"[pipeline] WARNING: Could not resolve PR number for branch {branch}", file=sys.stderr)
+        print(f"[pipeline] No review of branch {branch}: {e}", file=sys.stderr)
 
     report: Dict[str, Any] = {
         "repo_root": repo_root,
         "branch": branch,
         "sha": commit or sha,
-        "base": base,
-        "base_sha": base_commit,
-        "pr_number": pr_number,
+        "base": pr.get("baseRefName"),
+        "base_sha": pr.get("baseRefOid"),
+        "pr_number": pr.get("number"),
         "phases": {},
     }
 
     # --- Phase 1: Bot thread resolution ---
-    # Without a number gh would take the PR of whatever branch is checked out.
-    p1 = no_review if not pr_number else phase1_bot_threads(
+    p1 = no_review if not pr else phase1_bot_threads(
         repo_root=repo_root,
         branch=branch,
         config=config,
-        pr_number=pr_number,
-        skip_delay=skip_delay,
+        pr_number=pr["number"],
         dry_run=dry_run,
     )
     report["phases"]["1_bot_threads"] = p1
@@ -658,8 +662,8 @@ def run_pipeline(
         repo_root=repo_root,
         config=config,
         commit=commit,
-        base=base,
-        base_commit=base_commit,
+        base=pr["baseRefName"],
+        base_commit=pr["baseRefOid"],
         branch=branch,
         review_type="review",
         dry_run=dry_run,
@@ -683,8 +687,8 @@ def run_pipeline(
         repo_root=repo_root,
         config=config,
         commit=commit,
-        base=base,
-        base_commit=base_commit,
+        base=pr["baseRefName"],
+        base_commit=pr["baseRefOid"],
         branch=branch,
         review_type="adversarial-review",
         dry_run=dry_run,
@@ -711,9 +715,11 @@ def run_pipeline(
     report["phases"]["4_rereviews_needed"] = findings_remain
 
     # --- Phase 5: Final sweep ---
-    p5 = no_review if not pr_number else phase5_final_sweep(
+    p5 = no_review if not pr else phase5_final_sweep(
         repo_root=repo_root,
-        pr_number=pr_number,
+        branch=branch,
+        commit=commit,
+        pr=pr,
         dry_run=dry_run,
     )
     report["phases"]["5_final_sweep"] = p5
@@ -800,7 +806,7 @@ def _print_human(result: dict) -> None:
 
     print(f"Pipeline result for {branch} ({sha}): {status}")
     if result.get("base_sha"):
-        print(f"Compared with {result['base']} ({result['base_sha']})")
+        print(f"Base: {result['base']} ({result['base_sha']})")
     print()
 
     phases = result.get("phases", {})
@@ -819,6 +825,10 @@ def _print_human(result: dict) -> None:
             print(f"  {label}: verdict={p.get('verdict')}, findings={p.get('total_findings', 0)}, fixable={len(p.get('fixable_findings', []))}")
         else:
             print(f"  {label}: {pstatus}{_refusal_reason(p)}")
+
+    p5 = phases.get("5_final_sweep", {})
+    if p5.get("status") == "error":
+        print(f"  Final sweep: error{_refusal_reason(p5)}")
 
     # Fix requests
     fixes = result.get("fix_requests", [])

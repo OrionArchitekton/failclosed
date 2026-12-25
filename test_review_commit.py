@@ -62,7 +62,7 @@ class Setup:
         self.tmp, self.monkeypatch = tmp_path, monkeypatch
         self.repo, self.other = tmp_path / "repo", tmp_path / "other"
         self.worktrees, self.log = tmp_path / "worktrees", tmp_path / "log.jsonl"
-        self.fake_gh([{"number": 7, "baseRefName": "main"}])
+        self.gh_answer = tmp_path / "pull_requests.json"
         git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
         git(tmp_path, "init", "-q", "-b", "main", "repo")
         git(self.repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
@@ -73,22 +73,36 @@ class Setup:
         self.old = commit(self.repo, "old")
         git(self.repo, "push", "-q", "origin", "feature-x")
         git(tmp_path, "clone", "-q", "-b", "feature-x", str(tmp_path / "origin.git"), "other")
+        self.fake_gh([self.pr()])
+
+    def pr(self, **fields) -> dict:
+        """An open pull request of a branch named feature-x, as gh describes it."""
+        return {"number": 7, "baseRefName": "main", "baseRefOid": self.trunk,
+                "headRefOid": self.old, **fields}
 
     def fake_gh(self, pull_requests: list, exit_code: int = 0) -> None:
-        """A `gh` on the PATH that knows only these open pull requests and obeys --limit."""
+        """A `gh` on the PATH: answers from a file, only the fields asked for, up to --limit."""
+        self.gh_answer.write_text(json.dumps(pull_requests))
         gh = self.tmp / "bin" / "gh"
         gh.parent.mkdir(exist_ok=True)
         gh.write_text(
             f"#!{sys.executable}\nimport json, sys\n"
-            f"limit = int(sys.argv[sys.argv.index('--limit') + 1])\n"
-            f"print(json.dumps({pull_requests!r}[:limit]))\nsys.exit({exit_code})\n")
+            "option = lambda name: sys.argv[sys.argv.index(name) + 1]\n"
+            f"prs = json.load(open({str(self.gh_answer)!r}))[:int(option('--limit'))]\n"
+            "print(json.dumps([{k: pr[k] for k in option('--json').split(',')} for pr in prs]))\n"
+            f"sys.exit({exit_code})\n")
         gh.chmod(0o755)
         self.monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
 
-    def target_release_branch(self) -> None:
-        """The pull request goes to release/1, which lacks what main has since the root."""
-        git(self.repo, "push", "-q", "origin", f"{self.root}:refs/heads/release/1")
-        self.fake_gh([{"number": 7, "baseRefName": "release/1"}])
+    def changing_to(self, pull_requests: list) -> str:
+        """A command after which gh gives this answer instead."""
+        later = self.tmp / "later.json"
+        later.write_text(json.dumps(pull_requests))
+        return f"cp '{later}' '{self.gh_answer}'"
+
+    def refs(self) -> str:
+        assert not (self.repo / ".git" / "FETCH_HEAD").exists()
+        return git(self.repo, "for-each-ref")
 
     def push_newer(self) -> str:
         """A commit on origin that the user's clone does not have yet."""
@@ -96,7 +110,14 @@ class Setup:
         git(self.other, "push", "-q", "origin", "feature-x")
         return newer
 
-    def run(self, extra: str = "", **ctx) -> dict:
+    def push_newer_base(self) -> str:
+        """The same for main."""
+        git(self.other, "checkout", "-q", "main")
+        newer = commit(self.other, "hotfix")
+        git(self.other, "push", "-q", "origin", "main")
+        return newer
+
+    def run(self, extra: str = "", dry_run: bool = False, skip_delay: bool = True, **ctx) -> dict:
         config = dict(rrp.DEFAULTS)
         config.update(
             reviewer_command=[sys.executable, "-c", REVIEWER, str(self.log), extra],
@@ -111,7 +132,7 @@ class Setup:
         self.monkeypatch.setattr(rrp, "resolve_bot_threads_run", threads)
         path = self.tmp / "ctx.json"
         path.write_text(json.dumps({"repo_root": str(self.repo), "branch": "feature-x", **ctx}))
-        return rrp.run_pipeline(str(path), skip_delay=True)
+        return rrp.run_pipeline(str(path), skip_delay=skip_delay, dry_run=dry_run)
 
     def passes(self) -> list:
         return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -148,18 +169,17 @@ def test_both_passes_read_the_named_commit_in_a_checkout_of_their_own(setup):
 
 def test_stale_local_branch_is_not_what_gets_approved(setup):
     newer = setup.push_newer()
+    setup.fake_gh([setup.pr(headRefOid=newer)])
     report = setup.run(sha=newer)
     assert [(p["head"], p["file"]) for p in setup.passes()] == [(newer, "newer")] * 2
     assert (report["status"], report["sha"]) == ("MERGE_READY", newer)
     assert git(setup.repo, "rev-parse", "feature-x") == setup.old
 
 
-def test_branch_that_moves_between_the_passes_does_not_move_the_review(setup):
+def test_local_branch_that_moves_between_the_passes_does_not_move_the_review(setup):
     git(setup.repo, "checkout", "-q", "main")
-    newer = setup.push_newer()
-    move = f"git -C '{setup.repo}' fetch -q origin && git -C '{setup.repo}' branch -f feature-x {newer}"
-    report = setup.run(sha=setup.old, extra=move)
-    assert git(setup.repo, "rev-parse", "feature-x") == newer
+    report = setup.run(sha=setup.old, extra=f"git -C '{setup.repo}' branch -f feature-x main")
+    assert git(setup.repo, "rev-parse", "feature-x") == setup.trunk
     assert [p["head"] for p in setup.passes()] == [setup.old] * 2
     assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
 
@@ -251,12 +271,13 @@ def test_replacement_of_the_commit_is_not_what_gets_reviewed(setup):
     assert report["status"] == "MERGE_READY"
 
 
-def test_change_is_compared_with_the_base_of_the_pull_request_on_origin(setup):
-    setup.target_release_branch()
-    git(setup.repo, "branch", "release/1", "main")
-    git(setup.repo, "update-ref", "refs/remotes/origin/release/1", setup.trunk)
-    move_the_base = f"git -C '{setup.repo}' push -q origin {setup.trunk}:refs/heads/release/1"
-    report = setup.run(sha=setup.old, extra=move_the_base)
+def test_change_is_compared_with_the_base_commit_of_the_pull_request(setup):
+    # The pull request goes to release/1, which lacks what main has since the root.
+    # Here and on origin, a fork say, a branch of that name has the change already.
+    setup.fake_gh([setup.pr(baseRefName="release/1", baseRefOid=setup.root)])
+    git(setup.repo, "branch", "release/1", setup.old)
+    git(setup.repo, "push", "-q", "origin", "release/1")
+    report = setup.run(sha=setup.old)
     passes = setup.passes()
     assert len(passes) == 2
     for p in passes:
@@ -270,17 +291,102 @@ def test_change_is_compared_with_the_base_of_the_pull_request_on_origin(setup):
 
 @pytest.mark.parametrize("pull_requests, exit_code, reason", [
     ([], 0, "no open pull request"),
-    ([{"number": 7, "baseRefName": "main"}], 1, "no open pull request"),
-    ([{"number": 7, "baseRefName": "gone"}], 0, "gone"),
-    ([{"number": n, "baseRefName": "main"} for n in (7, 8, 9)], 0,
-     "2 or more open pull requests for this branch"),
-], ids=["none", "gh fails", "base is gone", "more than one"])
-def test_without_a_base_there_is_no_review(setup, pull_requests, exit_code, reason):
-    setup.fake_gh(pull_requests, exit_code)
+    ([{}], 1, "gh pr list failed"),
+    ([{"headRefOid": "0123456789" * 4}], 0, "no open pull request"),
+    ([{"number": 7}, {"number": 8, "baseRefName": "release/1"}, {"number": 9}], 0, "3 open pull requests"),
+], ids=["none", "gh fails", "another commit under the same name", "more than one"])
+def test_without_the_one_pull_request_of_the_commit_there_is_no_review(
+        setup, pull_requests, exit_code, reason):
+    setup.fake_gh([setup.pr(**fields) for fields in pull_requests], exit_code)
+    report = setup.run(sha=setup.old)
+    assert_refused(report, reason)
+    assert setup.passes() == []
+    # Nor is any thread read or answered, of whatever pull request.
+    assert setup.threads_read_of == []
+    assert report["phases"]["1_bot_threads"]["status"] == "error"
+
+
+def test_same_branch_name_in_a_fork_does_not_matter(setup):
+    forks = [setup.pr(number=n, headRefOid=f"{n:040}", baseRefName="other") for n in range(10, 50)]
+    setup.fake_gh([*forks, setup.pr()])
+    report = setup.run(sha=setup.old)
+    assert (report["status"], report["pr_number"], report["base"]) == ("MERGE_READY", 7, "main")
+    assert setup.threads_read_of == [7, 7]
+
+
+def test_pull_request_is_looked_up_after_the_wait(setup):
+    setup.fake_gh([setup.pr(headRefOid=setup.trunk)])  # GitHub does not show the push yet
+    waited = []
+
+    def sleep(seconds):
+        waited.append(seconds)
+        setup.fake_gh([setup.pr()])
+
+    setup.monkeypatch.setattr(rrp.time, "sleep", sleep)
+    assert setup.run(sha=setup.old, skip_delay=False)["status"] == "MERGE_READY"
+    assert waited == [0]
+
+
+def test_missing_base_commit_is_fetched_without_moving_a_ref(setup):
+    base = setup.push_newer_base()
+    setup.fake_gh([setup.pr(baseRefOid=base)])
+    before = setup.refs()
+    report = setup.run(sha=setup.old)
+    assert (report["status"], report["base_sha"]) == ("MERGE_READY", base)
+    assert setup.refs() == before
+
+
+def test_dry_run_moves_no_ref(setup):
+    newer, base = setup.push_newer(), setup.push_newer_base()
+    setup.fake_gh([setup.pr(headRefOid=newer, baseRefOid=base)])
+    before = setup.refs()
+    report = setup.run(sha=newer, dry_run=True)
+    assert report["phases"]["2_standard"]["status"] == "dry_run"
+    assert (report["status"], report["sha"], report["base_sha"]) == ("FINDINGS_REMAIN", newer, base)
+    assert setup.refs() == before
+
+
+def test_base_commit_that_origin_does_not_have_is_an_error(setup):
+    setup.fake_gh([setup.pr(baseRefOid="0123456789" * 4)])
+    assert_refused(setup.run(sha=setup.old), "git fetch failed")
+    assert setup.passes() == []
+
+
+@pytest.mark.parametrize("base", ["old", "unrelated"])
+def test_nothing_to_compare_is_not_a_pass(setup, base):
+    tree = git(setup.repo, "rev-parse", "HEAD^{tree}")
+    unrelated = git(setup.repo, "commit-tree", "-m", "no common history", tree)
+    base_commit, reason = {
+        "old": (setup.old, "nothing to review"),
+        "unrelated": (unrelated, "no merge base"),
+    }[base]
+    setup.fake_gh([setup.pr(baseRefOid=base_commit)])
     assert_refused(setup.run(sha=setup.old), reason)
     assert setup.passes() == []
-    # None would mean the pull request of whatever branch is checked out.
-    assert None not in setup.threads_read_of
+
+
+@pytest.mark.parametrize("change, reason", [
+    (None, "no open pull request"),
+    ({"headRefOid": "0123456789" * 4}, "no open pull request"),
+    ({"baseRefName": "release/1"}, "release/1"),
+    ({"number": 8}, "#8"),
+], ids=["closed", "pushed to", "retargeted", "replaced"])
+def test_pull_request_that_changes_during_the_review_is_not_approved(setup, capsys, change, reason):
+    later = [] if change is None else [setup.pr(**change)]
+    report = setup.run(sha=setup.old, extra=setup.changing_to(later))
+    assert len(setup.passes()) == 2
+    assert report["status"] == "FINDINGS_REMAIN"
+    assert report["phases"]["2_standard"]["verdict"] == "pass"
+    assert report["phases"]["5_final_sweep"]["status"] == "error"
+    assert reason in report["phases"]["5_final_sweep"]["error"]
+    rrp._print_human(report)
+    assert reason in capsys.readouterr().out
+
+
+def test_base_branch_that_only_moves_on_does_not_undo_the_approval(setup):
+    moved = setup.changing_to([setup.pr(baseRefOid="0123456789" * 4)])
+    report = setup.run(sha=setup.old, extra=moved)
+    assert (report["status"], report["base_sha"]) == ("MERGE_READY", setup.trunk)
 
 
 def test_failed_worktree_never_falls_back_to_the_checkout_of_the_user(setup):
