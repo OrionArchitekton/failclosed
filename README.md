@@ -210,6 +210,12 @@ missing from the context, still unknown after one `git fetch` of the branch, or
 cannot be checked out, or if the reviewer leaves it, the pass is an error and
 the gate stays closed. The report names the full commit in `sha`.
 
+Both passes compare it with the base branch of the open pull request, as `origin`
+has it when the run starts; the report names that branch in `base` and its commit
+in `base_sha`. Without an open pull request or its base there is no approval. An
+approval holds for this base only: a pull request that gets another base needs a
+new run.
+
 ## Wiring it in
 
 Write the context JSON from a `post-push` git hook or a GitHub Action after a

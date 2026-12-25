@@ -131,6 +131,12 @@ reported success, and carried the fields it must; anything else is
   (after one fetch of the branch) blocks, and so does a worktree that cannot be
   created or that is on another commit after the pass. A worktree of yours is no
   longer used, and uncommitted edits are not part of the review.
+  The reviewer was not told the base either, so for a pull request into a release
+  branch it could compare with the trunk and miss changes. Both passes now get the
+  base branch of the pull request and its commit on `origin`, and the report names
+  them (`base`, `base_sha`). No open pull request or no base blocks. Git
+  replacement refs, which can show other files under the same commit id, are
+  switched off for the review.
 
 Two more defects, neither of which ever ended `MERGE_READY`:
 
@@ -156,7 +162,8 @@ Two more defects, neither of which ever ended `MERGE_READY`:
   with too many digits to read (readable_json)`.
 - `NaN`, `Infinity` and a number such as `1e1000` in a JSON review are refused as
   `parse_error`. They used to pass into the report, which was then not valid JSON.
-- The review prompt names the commit, the branch and the trunk branches.
+- The review prompt names the commit, its branch, the base and the `git diff`
+  command that shows the change.
 
 ### Added
 

@@ -10,7 +10,9 @@ commit shows up in the log.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -26,6 +28,7 @@ log, extra = sys.argv[1], sys.argv[2]
 entry = {
     "head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
     "file": open("app.txt").read(),
+    "shown": subprocess.run(["git", "show", "HEAD:app.txt"], capture_output=True, text=True).stdout,
     "cwd": os.getcwd(),
     "prompt": sys.stdin.read(),
 }
@@ -59,15 +62,30 @@ class Setup:
         self.tmp, self.monkeypatch = tmp_path, monkeypatch
         self.repo, self.other = tmp_path / "repo", tmp_path / "other"
         self.worktrees, self.log = tmp_path / "worktrees", tmp_path / "log.jsonl"
+        self.fake_gh([{"number": 7, "baseRefName": "main"}])
         git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
         git(tmp_path, "init", "-q", "-b", "main", "repo")
         git(self.repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
-        commit(self.repo, "trunk")
+        self.root = commit(self.repo, "root")
+        self.trunk = commit(self.repo, "trunk")
         git(self.repo, "push", "-q", "origin", "main")
         git(self.repo, "checkout", "-q", "-b", "feature-x")
         self.old = commit(self.repo, "old")
         git(self.repo, "push", "-q", "origin", "feature-x")
         git(tmp_path, "clone", "-q", "-b", "feature-x", str(tmp_path / "origin.git"), "other")
+
+    def fake_gh(self, pull_requests: list, exit_code: int = 0) -> None:
+        """A `gh` on the PATH that knows only these open pull requests."""
+        gh = self.tmp / "bin" / "gh"
+        gh.parent.mkdir(exist_ok=True)
+        gh.write_text(f"#!/bin/sh\necho '{json.dumps(pull_requests)}'\nexit {exit_code}\n")
+        gh.chmod(0o755)
+        self.monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
+
+    def target_release_branch(self) -> None:
+        """The pull request goes to release/1, which lacks what main has since the root."""
+        git(self.repo, "push", "-q", "origin", f"{self.root}:refs/heads/release/1")
+        self.fake_gh([{"number": 7, "baseRefName": "release/1"}])
 
     def push_newer(self) -> str:
         """A commit on origin that the user's clone does not have yet."""
@@ -81,7 +99,6 @@ class Setup:
             reviewer_command=[sys.executable, "-c", REVIEWER, str(self.log), extra],
             bot_wait_seconds=0, worktree_dir=str(self.worktrees))
         self.monkeypatch.setattr(rrp, "load_config", lambda config_path=None: config)
-        self.monkeypatch.setattr(rrp, "resolve_pr_number", lambda repo_root, branch: 7)
         self.monkeypatch.setattr(
             rrp, "resolve_bot_threads_run",
             lambda repo_path, pr_number: {"pr": {}, "threads": [], "summary": {}})
@@ -184,7 +201,8 @@ def test_short_id_is_allowed_and_reported_in_full(setup):
     assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
 
 
-def test_ambiguous_short_id_is_an_error(setup):
+@pytest.mark.parametrize("branch_with_that_name", [False, True])
+def test_ambiguous_short_id_is_an_error(setup, branch_with_that_name):
     tree = git(setup.repo, "rev-parse", "HEAD^{tree}")
     seen: dict = {}
     for n in range(100_000):
@@ -194,14 +212,63 @@ def test_ambiguous_short_id_is_an_error(setup):
             break
         seen[prefix] = body
     for twin in (seen[prefix], body):
-        git(setup.repo, "hash-object", "-t", "commit", "-w", "--stdin", stdin=twin)
+        full = git(setup.repo, "hash-object", "-t", "commit", "-w", "--stdin", stdin=twin)
+    if branch_with_that_name:
+        git(setup.repo, "branch", prefix, full)
     assert_refused(setup.run(sha=prefix), prefix)
     assert setup.passes() == []
 
 
 def test_branch_named_like_the_short_id_is_not_taken_for_it(setup):
     git(setup.repo, "branch", setup.old[:7], "main")
-    assert_refused(setup.run(sha=setup.old[:7]), setup.old[:7])
+    report = setup.run(sha=setup.old[:7])
+    assert [p["head"] for p in setup.passes()] == [setup.old] * 2
+    assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
+
+
+def test_short_id_that_a_file_shares_is_still_one_commit(setup):
+    for n in itertools.count():
+        text = b"%d" % n
+        if hashlib.sha1(b"blob %d\0" % len(text) + text).hexdigest()[:4] == setup.old[:4]:
+            break
+    git(setup.repo, "hash-object", "-w", "--stdin", stdin=text)
+    report = setup.run(sha=setup.old[:4])
+    assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
+
+
+def test_replacement_of_the_commit_is_not_what_gets_reviewed(setup):
+    git(setup.repo, "replace", setup.old, setup.trunk)
+    assert git(setup.repo, "show", f"{setup.old}:app.txt") == "trunk"
+    report = setup.run(sha=setup.old)
+    assert [(p["head"], p["file"], p["shown"]) for p in setup.passes()] == [(setup.old, "old", "old")] * 2
+    assert report["status"] == "MERGE_READY"
+
+
+def test_change_is_compared_with_the_base_of_the_pull_request_on_origin(setup):
+    setup.target_release_branch()
+    git(setup.repo, "branch", "release/1", "main")
+    git(setup.repo, "update-ref", "refs/remotes/origin/release/1", setup.trunk)
+    move_the_base = f"git -C '{setup.repo}' push -q origin {setup.trunk}:refs/heads/release/1"
+    report = setup.run(sha=setup.old, extra=move_the_base)
+    passes = setup.passes()
+    assert len(passes) == 2
+    for p in passes:
+        assert f"git diff {setup.root}...{setup.old}" in p["prompt"]
+        assert "release/1" in p["prompt"]
+        assert "main" not in p["prompt"]
+    assert (report["status"], report["base"], report["base_sha"]) == ("MERGE_READY", "release/1", setup.root)
+    # What main has and the release branch lacks is part of the reviewed change.
+    assert "-root\n" in git(setup.repo, "diff", f"{report['base_sha']}...{report['sha']}")
+
+
+@pytest.mark.parametrize("pull_requests, exit_code, reason", [
+    ([], 0, "no open pull request"),
+    ([{"number": 7, "baseRefName": "main"}], 1, "no open pull request"),
+    ([{"number": 7, "baseRefName": "gone"}], 0, "gone"),
+], ids=["none", "gh fails", "base is gone"])
+def test_without_a_base_there_is_no_review(setup, pull_requests, exit_code, reason):
+    setup.fake_gh(pull_requests, exit_code)
+    assert_refused(setup.run(sha=setup.old), reason)
     assert setup.passes() == []
 
 
@@ -227,6 +294,8 @@ def test_variables_of_a_calling_git_hook_do_not_redirect_the_review(setup):
     assert report["status"] == "MERGE_READY"
 
 
-def test_human_report_names_the_full_commit(setup, capsys):
+def test_human_report_names_the_full_commit_and_the_base(setup, capsys):
     rrp._print_human(setup.run(sha=setup.old[:8]))
-    assert setup.old in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert setup.old in out
+    assert f"main ({setup.trunk})" in out
