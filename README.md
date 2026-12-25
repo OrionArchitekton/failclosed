@@ -212,9 +212,10 @@ the gate stays closed. The report names the full commit in `sha`.
 
 Both passes compare it with the base branch of the open pull request, as `origin`
 has it when the run starts; the report names that branch in `base` and its commit
-in `base_sha`. Without an open pull request or its base there is no approval. An
-approval holds for this base only: a pull request that gets another base needs a
-new run.
+in `base_sha`. Without an open pull request or its base there is no approval, and
+neither is there with more than one open pull request for the branch name, a
+fork's branch included. An approval holds for this base only: a pull request that
+gets another base needs a new run.
 
 ## Wiring it in
 
@@ -259,6 +260,9 @@ the limits known today; there may be others.
   `Final verdict: fix`, a full-width colon, or a YAML list of findings does not
   stop the approval. Broken JSON that does not open the output, such as one
   behind a sentence, is read as text too.
+- **The base is read from the remote `origin`.** In a clone whose `origin` is your
+  fork, that is the fork's copy of the base branch, which can differ from the one
+  the pull request goes into.
 
 Some good reviews are refused as well. A line that opens with a bracketed word,
 such as `- [x] tests ran` or a Markdown link, blocks a text approval, and so does

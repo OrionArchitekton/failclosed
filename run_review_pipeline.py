@@ -170,11 +170,13 @@ def resolve_pr(repo_root: str, branch: str) -> Tuple[Optional[int], Optional[str
     """Resolve the number and the base branch of a branch's open PR using gh CLI.
 
     Uses `gh pr list --head <branch>` which works regardless of which branch
-    is currently checked out locally.
+    is currently checked out locally. RuntimeError for more than one open PR:
+    they can have different bases, and gh also lists a fork's branch of that name.
     """
+    prs = []
     try:
         result = subprocess.run(
-            ["gh", "pr", "list", "--head", branch, "--json", "number,baseRefName", "--limit", "1"],
+            ["gh", "pr", "list", "--head", branch, "--json", "number,baseRefName", "--limit", "2"],
             capture_output=True,
             text=True,
             cwd=repo_root,
@@ -183,10 +185,12 @@ def resolve_pr(repo_root: str, branch: str) -> Tuple[Optional[int], Optional[str
             print(f"[resolve_pr] gh pr list failed: {result.stderr.strip()}", file=sys.stderr)
             return None, None
         prs = json.loads(result.stdout)
-        if prs:
+        if len(prs) == 1:
             return int(prs[0]["number"]), prs[0]["baseRefName"]
     except Exception as e:
         print(f"[resolve_pr] Error: {e}", file=sys.stderr)
+    if len(prs) > 1:
+        raise RuntimeError("2 or more open pull requests for this branch")
     return None, None
 
 
@@ -586,21 +590,20 @@ def run_pipeline(
         # Enough time has elapsed (or no pushed_at) — proceed without sleeping.
         skip_delay = True
 
-    # Resolve the PR from the branch (works even when canonical home is on a different branch)
-    pr_number, base = resolve_pr(repo_root, branch)
-    if pr_number:
-        print(f"[pipeline] Resolved PR #{pr_number} for branch {branch}", file=sys.stderr)
-    else:
-        print(f"[pipeline] WARNING: Could not resolve PR number for branch {branch}", file=sys.stderr)
-
     # The one commit that both passes read, the one base they compare it with, and
     # what the report names. Without both there is no review: each phase is an error.
-    commit = base_commit = no_review = None
+    pr_number = base = commit = base_commit = no_review = None
     try:
+        # Resolve the PR from the branch (works even when canonical home is on a different branch)
+        pr_number, base = resolve_pr(repo_root, branch)
         commit = _resolve_commit(repo_root, sha, branch)
         base_commit = _resolve_base(repo_root, base)
     except Exception as e:
         no_review = {"status": "error", "error": str(e)}
+    if pr_number:
+        print(f"[pipeline] Resolved PR #{pr_number} for branch {branch}", file=sys.stderr)
+    else:
+        print(f"[pipeline] WARNING: Could not resolve PR number for branch {branch}", file=sys.stderr)
 
     report: Dict[str, Any] = {
         "repo_root": repo_root,
@@ -613,7 +616,8 @@ def run_pipeline(
     }
 
     # --- Phase 1: Bot thread resolution ---
-    p1 = phase1_bot_threads(
+    # Without a number gh would take the PR of whatever branch is checked out.
+    p1 = no_review if not pr_number else phase1_bot_threads(
         repo_root=repo_root,
         branch=branch,
         config=config,
@@ -707,7 +711,7 @@ def run_pipeline(
     report["phases"]["4_rereviews_needed"] = findings_remain
 
     # --- Phase 5: Final sweep ---
-    p5 = phase5_final_sweep(
+    p5 = no_review if not pr_number else phase5_final_sweep(
         repo_root=repo_root,
         pr_number=pr_number,
         dry_run=dry_run,

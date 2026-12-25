@@ -75,10 +75,13 @@ class Setup:
         git(tmp_path, "clone", "-q", "-b", "feature-x", str(tmp_path / "origin.git"), "other")
 
     def fake_gh(self, pull_requests: list, exit_code: int = 0) -> None:
-        """A `gh` on the PATH that knows only these open pull requests."""
+        """A `gh` on the PATH that knows only these open pull requests and obeys --limit."""
         gh = self.tmp / "bin" / "gh"
         gh.parent.mkdir(exist_ok=True)
-        gh.write_text(f"#!/bin/sh\necho '{json.dumps(pull_requests)}'\nexit {exit_code}\n")
+        gh.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            f"limit = int(sys.argv[sys.argv.index('--limit') + 1])\n"
+            f"print(json.dumps({pull_requests!r}[:limit]))\nsys.exit({exit_code})\n")
         gh.chmod(0o755)
         self.monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
 
@@ -99,9 +102,13 @@ class Setup:
             reviewer_command=[sys.executable, "-c", REVIEWER, str(self.log), extra],
             bot_wait_seconds=0, worktree_dir=str(self.worktrees))
         self.monkeypatch.setattr(rrp, "load_config", lambda config_path=None: config)
-        self.monkeypatch.setattr(
-            rrp, "resolve_bot_threads_run",
-            lambda repo_path, pr_number: {"pr": {}, "threads": [], "summary": {}})
+        self.threads_read_of: list = []
+
+        def threads(repo_path, pr_number):
+            self.threads_read_of.append(pr_number)
+            return {"pr": {}, "threads": [], "summary": {}}
+
+        self.monkeypatch.setattr(rrp, "resolve_bot_threads_run", threads)
         path = self.tmp / "ctx.json"
         path.write_text(json.dumps({"repo_root": str(self.repo), "branch": "feature-x", **ctx}))
         return rrp.run_pipeline(str(path), skip_delay=True)
@@ -265,11 +272,15 @@ def test_change_is_compared_with_the_base_of_the_pull_request_on_origin(setup):
     ([], 0, "no open pull request"),
     ([{"number": 7, "baseRefName": "main"}], 1, "no open pull request"),
     ([{"number": 7, "baseRefName": "gone"}], 0, "gone"),
-], ids=["none", "gh fails", "base is gone"])
+    ([{"number": n, "baseRefName": "main"} for n in (7, 8, 9)], 0,
+     "2 or more open pull requests for this branch"),
+], ids=["none", "gh fails", "base is gone", "more than one"])
 def test_without_a_base_there_is_no_review(setup, pull_requests, exit_code, reason):
     setup.fake_gh(pull_requests, exit_code)
     assert_refused(setup.run(sha=setup.old), reason)
     assert setup.passes() == []
+    # None would mean the pull request of whatever branch is checked out.
+    assert None not in setup.threads_read_of
 
 
 def test_failed_worktree_never_falls_back_to_the_checkout_of_the_user(setup):

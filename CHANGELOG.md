@@ -134,7 +134,9 @@ reported success, and carried the fields it must; anything else is
   The reviewer was not told the base either, so for a pull request into a release
   branch it could compare with the trunk and miss changes. Both passes now get the
   base branch of the pull request and its commit on `origin`, and the report names
-  them (`base`, `base_sha`). No open pull request or no base blocks. Git
+  them (`base`, `base_sha`). No open pull request, more than one for the branch
+  name, or no base blocks. Without exactly one pull request no thread is answered
+  either; that used to happen in the one of whatever branch was checked out. Git
   replacement refs, which can show other files under the same commit id, are
   switched off for the review.
 
