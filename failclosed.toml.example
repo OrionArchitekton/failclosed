@@ -36,7 +36,7 @@ reviewer_timeout_seconds = 600
 # Run a second, adversarial review pass after the standard one.
 adversarial_review = true
 
-# Working directory for temporary review worktrees.
+# Directory for the temporary worktrees, a new one for each review pass.
 worktree_dir = "/tmp"
 
 # Only resolve bot threads older than this, in minutes.

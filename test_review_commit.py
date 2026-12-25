@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""The review must read exactly the commit that the context names.
+
+Each test runs the pipeline on a real small git repository with a real origin.
+GitHub is stubbed. The reviewer is a real subprocess that approves everything
+and logs which commit and which files it saw, so an approval of the wrong
+commit shows up in the log.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import run_review_pipeline as rrp
+
+# Logs what the pass saw, then does the extra step a test asks for, then approves.
+REVIEWER = """
+import json, os, subprocess, sys
+log, extra = sys.argv[1], sys.argv[2]
+entry = {
+    "head": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
+    "file": open("app.txt").read(),
+    "cwd": os.getcwd(),
+    "prompt": sys.stdin.read(),
+}
+with open(log, "a") as f:
+    f.write(json.dumps(entry) + "\\n")
+if extra:
+    subprocess.run(extra, shell=True, check=True, capture_output=True)
+print('{"verdict": "pass", "findings": []}')
+"""
+
+
+def git(repo, *args: str, stdin: bytes | None = None) -> str:
+    out = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Dev", "-c", "user.email=dev@example.com",
+         "-c", "core.hooksPath=/dev/null", *args],
+        input=stdin, capture_output=True, check=True)
+    return out.stdout.decode().strip()
+
+
+def commit(repo, text: str) -> str:
+    (Path(repo) / "app.txt").write_text(text)
+    git(repo, "add", "app.txt")
+    git(repo, "commit", "-q", "-m", text)
+    return git(repo, "rev-parse", "HEAD")
+
+
+class Setup:
+    """origin, the user's clone, and a second clone that pushes a newer commit."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp, self.monkeypatch = tmp_path, monkeypatch
+        self.repo, self.other = tmp_path / "repo", tmp_path / "other"
+        self.worktrees, self.log = tmp_path / "worktrees", tmp_path / "log.jsonl"
+        git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
+        git(tmp_path, "init", "-q", "-b", "main", "repo")
+        git(self.repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
+        commit(self.repo, "trunk")
+        git(self.repo, "push", "-q", "origin", "main")
+        git(self.repo, "checkout", "-q", "-b", "feature-x")
+        self.old = commit(self.repo, "old")
+        git(self.repo, "push", "-q", "origin", "feature-x")
+        git(tmp_path, "clone", "-q", "-b", "feature-x", str(tmp_path / "origin.git"), "other")
+
+    def push_newer(self) -> str:
+        """A commit on origin that the user's clone does not have yet."""
+        newer = commit(self.other, "newer")
+        git(self.other, "push", "-q", "origin", "feature-x")
+        return newer
+
+    def run(self, extra: str = "", **ctx) -> dict:
+        config = dict(rrp.DEFAULTS)
+        config.update(
+            reviewer_command=[sys.executable, "-c", REVIEWER, str(self.log), extra],
+            bot_wait_seconds=0, worktree_dir=str(self.worktrees))
+        self.monkeypatch.setattr(rrp, "load_config", lambda config_path=None: config)
+        self.monkeypatch.setattr(rrp, "resolve_pr_number", lambda repo_root, branch: 7)
+        self.monkeypatch.setattr(
+            rrp, "resolve_bot_threads_run",
+            lambda repo_path, pr_number: {"pr": {}, "threads": [], "summary": {}})
+        path = self.tmp / "ctx.json"
+        path.write_text(json.dumps({"repo_root": str(self.repo), "branch": "feature-x", **ctx}))
+        return rrp.run_pipeline(str(path), skip_delay=True)
+
+    def passes(self) -> list:
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def leftovers(self) -> list:
+        return sorted(self.worktrees.iterdir()) if self.worktrees.exists() else []
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    return Setup(tmp_path, monkeypatch)
+
+
+def assert_refused(report: dict, reason: str) -> None:
+    assert report["status"] == "FINDINGS_REMAIN"
+    for phase in ("2_standard", "3_adversarial"):
+        assert report["phases"][phase]["status"] == "error"
+        assert reason in report["phases"][phase]["error"]
+
+
+def test_both_passes_read_the_named_commit_in_a_checkout_of_their_own(setup):
+    report = setup.run(sha=setup.old)
+    assert report["status"] == "MERGE_READY"
+    assert report["sha"] == setup.old
+    passes = setup.passes()
+    assert [(p["head"], p["file"]) for p in passes] == [(setup.old, "old")] * 2
+    assert len({p["cwd"] for p in passes} | {str(setup.repo)}) == 3
+    for p in passes:
+        assert setup.old in p["prompt"]
+        assert "main" in p["prompt"]
+    assert setup.leftovers() == []
+    assert git(setup.repo, "worktree", "list").count("\n") == 0
+
+
+def test_stale_local_branch_is_not_what_gets_approved(setup):
+    newer = setup.push_newer()
+    report = setup.run(sha=newer)
+    assert [(p["head"], p["file"]) for p in setup.passes()] == [(newer, "newer")] * 2
+    assert (report["status"], report["sha"]) == ("MERGE_READY", newer)
+    assert git(setup.repo, "rev-parse", "feature-x") == setup.old
+
+
+def test_branch_that_moves_between_the_passes_does_not_move_the_review(setup):
+    git(setup.repo, "checkout", "-q", "main")
+    newer = setup.push_newer()
+    move = f"git -C '{setup.repo}' fetch -q origin && git -C '{setup.repo}' branch -f feature-x {newer}"
+    report = setup.run(sha=setup.old, extra=move)
+    assert git(setup.repo, "rev-parse", "feature-x") == newer
+    assert [p["head"] for p in setup.passes()] == [setup.old] * 2
+    assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
+
+
+def test_dirty_checkout_of_the_user_is_neither_read_nor_touched(setup):
+    (setup.repo / "app.txt").write_text("half-done edit")
+    (setup.repo / "new.txt").write_text("not added")
+    before = git(setup.repo, "status", "--porcelain")
+    report = setup.run(sha=setup.old)
+    assert [p["file"] for p in setup.passes()] == ["old"] * 2
+    assert report["status"] == "MERGE_READY"
+    assert (setup.repo / "app.txt").read_text() == "half-done edit"
+    assert git(setup.repo, "status", "--porcelain") == before
+    assert git(setup.repo, "rev-parse", "--abbrev-ref", "HEAD") == "feature-x"
+
+
+def test_worktree_of_the_user_is_neither_used_nor_removed(setup):
+    git(setup.repo, "checkout", "-q", "main")
+    mine = setup.worktrees / "review-worktree-feature-x"
+    git(setup.repo, "worktree", "add", "-q", str(mine), "feature-x")
+    (mine / "app.txt").write_text("half-done edit")
+    report = setup.run(sha=setup.old)
+    assert [p["file"] for p in setup.passes()] == ["old"] * 2
+    assert report["status"] == "MERGE_READY"
+    assert setup.leftovers() == [mine]
+    assert (mine / "app.txt").read_text() == "half-done edit"
+
+
+def test_unknown_commit_is_an_error(setup):
+    report = setup.run(sha="0123456789" * 4)
+    assert_refused(report, "0123456789")
+    assert setup.passes() == []
+
+
+@pytest.mark.parametrize("ctx", [
+    {}, {"sha": None}, {"sha": ""}, {"sha": 1234567}, {"sha": "HEAD"}, {"sha": "feature-x"},
+    {"sha": "main"}, {"sha": "HEAD~1"}, {"sha": "--all"},
+], ids=str)
+def test_context_without_a_commit_id_is_an_error(setup, ctx):
+    assert_refused(setup.run(**ctx), "names no commit id")
+    assert setup.passes() == []
+
+
+def test_short_id_is_allowed_and_reported_in_full(setup):
+    report = setup.run(sha=setup.old[:8].upper())
+    assert (report["status"], report["sha"]) == ("MERGE_READY", setup.old)
+
+
+def test_ambiguous_short_id_is_an_error(setup):
+    tree = git(setup.repo, "rev-parse", "HEAD^{tree}")
+    seen: dict = {}
+    for n in range(100_000):
+        body = f"tree {tree}\nauthor D <d@e.f> 0 +0000\ncommitter D <d@e.f> 0 +0000\n\n{n}\n".encode()
+        prefix = hashlib.sha1(b"commit %d\0" % len(body) + body).hexdigest()[:4]
+        if prefix in seen:
+            break
+        seen[prefix] = body
+    for twin in (seen[prefix], body):
+        git(setup.repo, "hash-object", "-t", "commit", "-w", "--stdin", stdin=twin)
+    assert_refused(setup.run(sha=prefix), prefix)
+    assert setup.passes() == []
+
+
+def test_branch_named_like_the_short_id_is_not_taken_for_it(setup):
+    git(setup.repo, "branch", setup.old[:7], "main")
+    assert_refused(setup.run(sha=setup.old[:7]), setup.old[:7])
+    assert setup.passes() == []
+
+
+def test_failed_worktree_never_falls_back_to_the_checkout_of_the_user(setup):
+    (setup.repo / ".git" / "worktrees").write_text("a file, so git cannot add a worktree")
+    assert_refused(setup.run(sha=setup.old), "git worktree failed")
+    assert setup.passes() == []
+    assert setup.leftovers() == []
+
+
+def test_reviewer_that_leaves_the_commit_is_an_error(setup):
+    assert_refused(setup.run(sha=setup.old, extra="git checkout -q --detach HEAD~1"), "after the pass")
+    assert [p["head"] for p in setup.passes()] == [setup.old] * 2
+    assert setup.leftovers() == []
+
+
+def test_variables_of_a_calling_git_hook_do_not_redirect_the_review(setup):
+    git(setup.other, "checkout", "-q", "main")
+    setup.monkeypatch.setenv("GIT_DIR", str(setup.other / ".git"))
+    setup.monkeypatch.setenv("GIT_INDEX_FILE", str(setup.other / ".git" / "index"))
+    report = setup.run(sha=setup.old)
+    assert [(p["head"], p["file"]) for p in setup.passes()] == [(setup.old, "old")] * 2
+    assert report["status"] == "MERGE_READY"
+
+
+def test_human_report_names_the_full_commit(setup, capsys):
+    rrp._print_human(setup.run(sha=setup.old[:8]))
+    assert setup.old in capsys.readouterr().out

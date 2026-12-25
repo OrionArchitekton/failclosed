@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 
@@ -58,7 +59,8 @@ def _offline(tmp_path, monkeypatch, reviewer_command, threads_error=None, **over
     config.update(overrides)
     monkeypatch.setattr(rrp, "load_config", lambda config_path=None: config)
     monkeypatch.setattr(rrp, "resolve_pr_number", lambda repo_root, branch: 7)
-    monkeypatch.setattr(rrp, "_ensure_on_branch", lambda repo_root, branch, worktree_dir: None)
+    monkeypatch.setattr(rrp, "_resolve_commit", lambda repo_root, sha, branch: sha)
+    monkeypatch.setattr(rrp, "_review_checkout", lambda repo_root, commit, worktree_dir: nullcontext(tmp_path))
 
     def fake_threads(repo_path, pr_number):
         if threads_error:
@@ -742,13 +744,40 @@ UNREADABLE = {
         f"Verdict: pass\n\n- [low] Rename tmp (a.py:{LONG_NUMBER})\n", "readable_line_number", "too many digits"),
     "number, text finding at the end": (
         f"Verdict: pass\n\n- [P3] Rename tmp -- a.py:{LONG_NUMBER}\n", "readable_line_number", "too many digits"),
+    "number, 101 digits": (PASS_WITH_EXTRA % ("9" * 101), "readable_json", "too many digits"),
+    "number, 101 digits after the point": (
+        PASS_WITH_EXTRA % ("0." + "9" * 101), "readable_json", "too many digits"),
+    "number, 101 digits in a text finding": (
+        f"Verdict: pass\n\n- [low] a.py:{'9' * 101} Rename tmp\n", "readable_line_number", "too many digits"),
+    **{
+        f"number, {number} as {place}": (output % number, "readable_json", "not finite")
+        for number in ("1e1000", "-1e1000", "NaN", "Infinity", "-Infinity")
+        for place, output in {
+            "extra key": PASS_WITH_EXTRA,
+            "line of a finding": LOW_FINDING_AT_LINE,
+            "extra key in prose": "My review:\n" + PASS_WITH_EXTRA,
+        }.items()
+    },
 }
+
+
+@pytest.fixture
+def no_digit_limit():
+    """Like python -X int_max_str_digits=0. Older versions never had a limit."""
+    if not hasattr(sys, "set_int_max_str_digits"):
+        yield
+        return
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    yield
+    sys.set_int_max_str_digits(before)
 
 
 @pytest.mark.parametrize("name", UNREADABLE)
 def test_unreadable_output_is_refused_and_the_report_says_why(tmp_path, monkeypatch, capsys, name):
     output, field, reason = UNREADABLE[name]
-    report = json.loads(_run_cli(tmp_path, monkeypatch, capsys, output, "--json"))
+    out = _run_cli(tmp_path, monkeypatch, capsys, output, "--json")
+    report = json.loads(out, parse_constant=pytest.fail)
     assert report["status"] == "FINDINGS_REMAIN"
     for phase in ("2_standard", "3_adversarial"):
         assert report["phases"][phase]["status"] == "parse_error"
@@ -757,10 +786,23 @@ def test_unreadable_output_is_refused_and_the_report_says_why(tmp_path, monkeypa
         assert reason in parsed["parse_warnings"][0]
 
 
+@pytest.mark.parametrize("name", [name for name in UNREADABLE if name.startswith("number")])
+def test_number_is_refused_without_the_limit_of_python(tmp_path, monkeypatch, capsys, no_digit_limit, name):
+    test_unreadable_output_is_refused_and_the_report_says_why(tmp_path, monkeypatch, capsys, name)
+
+
 def test_ordinary_nesting_and_numbers_are_still_read(tmp_path, monkeypatch, capsys):
-    for extra in ("[" * 99 + "1" + "]" * 99, "9" * 50):
+    for extra in ("[" * 99 + "1" + "]" * 99, "9" * 50, "-" + "9" * 99, "0.1234567890123456789", "1e300"):
         out = _run_cli(tmp_path, monkeypatch, capsys, PASS_WITH_EXTRA % extra, "--json")
         assert json.loads(out)["status"] == "MERGE_READY"
+
+
+@pytest.mark.parametrize("start", ["NaN", "Infinity", "1e1000", LONG_NUMBER], ids=lambda x: x[:8])
+def test_text_review_that_starts_with_such_a_number_keeps_its_findings(tmp_path, monkeypatch, start):
+    output = f"{start} is not handled.\n\nVerdict: fix\n\n- [high] a.py:3 Crash on {start[:8]}\n"
+    report = _run(tmp_path, monkeypatch, _reviewer_replaying(tmp_path, output))
+    assert report["status"] == "FINDINGS_REMAIN"
+    assert [(f["file"], f["line"]) for f in report["fix_requests"]] == [("a.py", 3)] * 2
 
 
 def test_human_report_says_why_a_review_was_refused(tmp_path, monkeypatch, capsys):

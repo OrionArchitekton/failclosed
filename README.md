@@ -27,8 +27,8 @@ reviewer output passes through a hardened parser, and a gate **refuses to report
 `MERGE_READY`** when the output is:
 
 - unparseable (output that opens with `{` and is not valid JSON is not retried
-  as text; JSON nested deeper than 100 levels and a number with thousands of
-  digits count as unreadable),
+  as text; JSON nested deeper than 100 levels, a number longer than 100
+  characters, `NaN` and infinity count as unreadable),
 - schema-invalid (a required field is missing; a null, blank, or non-string
   verdict counts as missing, `findings` must be a list of objects, and a
   finding severity must be `critical`, `high`, `medium`, `low`, or the
@@ -64,7 +64,8 @@ It runs one path, with no advisory fallback:
 
 1. **Wait for review bots**, then fetch and classify their threads.
 2. **Run the reviewer** (standard pass, then an adversarial pass) through a
-   configurable command seam.
+   configurable command seam, each pass in a checkout of its own at exactly the
+   commit under review.
 3. **Parse** the output through the multi-shape parser.
 4. **Fail-closed gate**: any unparseable / schema-invalid / contradictory /
    ambiguous result becomes a `parse_error`, which blocks `MERGE_READY`, and
@@ -202,12 +203,20 @@ reports `MERGE_READY`. `--non-blocking`
 returns `BOTS_PENDING` immediately when the push is younger than the bot-wait
 window instead of sleeping.
 
+`sha` is the commit under review, in full or as an unambiguous short id. Each
+pass reads that commit in a temporary worktree of its own, never in your
+checkout: another branch or an open edit there plays no part. If the commit is
+missing from the context, still unknown after one `git fetch` of the branch, or
+cannot be checked out, or if the reviewer leaves it, the pass is an error and
+the gate stays closed. The report names the full commit in `sha`.
+
 ## Wiring it in
 
 Write the context JSON from a `post-push` git hook or a GitHub Action after a
 push to a PR branch, then invoke failclosed. The deterministic status is the
 signal a merge gate consumes: `MERGE_READY` is the only status that clears the
-gate.
+gate. Merge with the commit that the report names, so that a later push is not
+merged along with it: `gh pr merge --match-head-commit <sha>`.
 
 ## Configuration
 

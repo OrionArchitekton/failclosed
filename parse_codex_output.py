@@ -8,6 +8,7 @@ Returns a canonical telemetry dict; parse_path in
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -69,11 +70,8 @@ def parse_codex_review(output: str) -> Dict[str, Any]:
     except RecursionError:
         return _refused_extraction(
             "readable_json", "the output holds JSON that is nested too deeply to read")
-    except ValueError:
-        # Not a syntax error, those never get here: Python does not convert a
-        # number with thousands of digits.
-        return _refused_extraction(
-            "readable_json", "the output holds a number with too many digits to read")
+    except _UnreadableNumberError as exc:
+        return _refused_extraction("readable_json", f"the output holds a number {exc}")
 
     return _unparseable_result(["no parseable JSON object found"])
 
@@ -96,20 +94,54 @@ def _unique_keys(pairs: List[tuple]) -> dict:
     return data
 
 
+class _UnreadableNumberError(Exception):
+    """A number the report cannot carry. Not a ValueError, as above."""
+
+
+# An own limit: the one of Python is a setting that a user can switch off.
+_MAX_NUMBER_LENGTH = 100
+
+
+def _to_int(text: str) -> int:
+    if len(text) > _MAX_NUMBER_LENGTH:
+        raise _UnreadableNumberError("with too many digits to read")
+    return int(text)
+
+
+def _to_float(text: str) -> float:
+    """Also takes NaN and Infinity, which json reads although JSON has neither."""
+    if len(text) > _MAX_NUMBER_LENGTH:
+        raise _UnreadableNumberError("with too many digits to read")
+    number = float(text)
+    if not math.isfinite(number):
+        raise _UnreadableNumberError(f"that is not finite ({text})")
+    return number
+
+
+_JSON_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_keys,
+    parse_int=_to_int,
+    parse_float=_to_float,
+    parse_constant=_to_float,
+)
+
+
 def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
     """Try to parse the entire output as a single JSON object."""
+    text = output.strip()
     try:
-        data = json.loads(output.strip(), object_pairs_hook=_unique_keys)
-    except (json.JSONDecodeError, ValueError):
+        data = _JSON_DECODER.decode(text)
+    except json.JSONDecodeError:
         return None
+    except _UnreadableNumberError:
+        if text.startswith("{"):
+            raise
+        return None  # a text that starts with a number, or a list
     if not isinstance(data, dict):
         return None
     if _is_stream_event(data):
         return _refused_event_stream()
     return _validate_and_finalize(data, parse_path="strict_json")
-
-
-_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_unique_keys)
 
 
 def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
@@ -509,7 +541,7 @@ def _split_file_from_body(rest: str) -> tuple[Optional[str], Optional[int], str]
         else:
             file = None
         if file is not None:
-            line = int(m.group("line")) if m.group("line") else None
+            line = _to_int(m.group("line")) if m.group("line") else None
             # Strip leading whitespace and trailing punctuation that bordered the token.
             body = rest[m.end():].lstrip(" \t,)]")
             return file, line, body
@@ -517,7 +549,7 @@ def _split_file_from_body(rest: str) -> tuple[Optional[str], Optional[int], str]
     paren = _PAREN_AFTER_TEXT_RE.search(rest)
     if paren:
         file = paren.group("file")
-        line = int(paren.group("line")) if paren.group("line") else None
+        line = _to_int(paren.group("line")) if paren.group("line") else None
         # Body = surrounding text minus the paren-wrapped reference, joined and stripped.
         body = (rest[:paren.start("prefix")] + paren.group("prefix") + rest[paren.end():]).strip()
         return file, line, body
@@ -525,7 +557,7 @@ def _split_file_from_body(rest: str) -> tuple[Optional[str], Optional[int], str]
     # codex >=~0.13x layout: 'Title — path:start-end' (path trails the title).
     emdash = _TRAILING_EMDASH_PATH_RE.match(rest)
     if emdash and _is_path_shaped(emdash.group("file")):
-        line = int(emdash.group("line")) if emdash.group("line") else None
+        line = _to_int(emdash.group("line")) if emdash.group("line") else None
         return emdash.group("file"), line, emdash.group("title").strip()
 
     return None, None, rest.strip()
@@ -587,11 +619,10 @@ def parse_native_review_stdout(stdout: str) -> Dict[str, Any]:
         rest = m.group("rest") or ""
         try:
             file, line, body = _split_file_from_body(rest)
-        except ValueError:
-            # Python does not convert a number with thousands of digits.
+        except _UnreadableNumberError as exc:
             return _refused_extraction(
                 "readable_line_number",
-                "a finding has a line number with too many digits to read",
+                f"a finding has a line number {exc}",
                 parse_path="native_text",
             )
         findings.append({

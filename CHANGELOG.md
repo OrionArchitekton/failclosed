@@ -8,7 +8,7 @@ behavior changes).
 
 ### Fixed
 
-Seventeen **fail-open** paths, each of which ended `MERGE_READY`. They share one
+Eighteen **fail-open** paths, each of which ended `MERGE_READY`. They share one
 root: the gate enumerated bad states and read missing evidence as clean. It now
 admits `MERGE_READY` only on positive evidence that every required phase ran,
 reported success, and carried the fields it must; anything else is
@@ -119,6 +119,18 @@ reported success, and carried the fields it must; anything else is
   word and did not become a finding is now `parse_error`. Behavior change: a
   checkbox such as `- [x] tests ran`, or a line that starts with a Markdown link,
   now blocks a text approval too.
+- **Fail-open: an approval for a commit that nobody reviewed.** The review ran in
+  a checkout picked by branch name, and the report repeated the `sha` of the
+  context beside it, unchecked. A stale local branch, a push during the review,
+  an open edit in your checkout, or a worktree that could not be created (the
+  review then read whatever was checked out) could each end in `MERGE_READY` for
+  the wrong commit. Only a `reviewer_command` of your own could get there, because
+  the old default never passed. Both passes now read exactly the commit in `sha`,
+  each in a temporary worktree of its own, and the report names the full id.
+  Behavior change: a `sha` that is missing, not a commit id, ambiguous or unknown
+  (after one fetch of the branch) blocks, and so does a worktree that cannot be
+  created or that is on another commit after the pass. A worktree of yours is no
+  longer used, and uncommitted edits are not part of the review.
 
 Two more defects, neither of which ever ended `MERGE_READY`:
 
@@ -134,13 +146,17 @@ Two more defects, neither of which ever ended `MERGE_READY`:
 - **Two kinds of output ended the tool with a traceback.** Very deeply nested JSON
   and a number with thousands of digits (in JSON, or as the line number of a text
   finding) are now refused as `parse_error`. Behavior change: JSON nested deeper
-  than 100 levels is refused on every Python version.
+  than 100 levels and a number longer than 100 characters are refused on every
+  Python version and with every setting.
 
 ### Changed
 
 - The report for people (without `--json`) says why a review was refused, for
   example `Standard review: parse_error, refused because the output holds a number
   with too many digits to read (readable_json)`.
+- `NaN`, `Infinity` and a number such as `1e1000` in a JSON review are refused as
+  `parse_error`. They used to pass into the report, which was then not valid JSON.
+- The review prompt names the commit, the branch and the trunk branches.
 
 ### Added
 
