@@ -25,7 +25,8 @@ The reviewer is invoked as a configurable subprocess command
   - reads the reviewer's output from the command's STDOUT.
 The captured stdout is handed unchanged to the parser functions in
 ``parse_codex_output``. Any executable that honors this stdin->stdout contract
-can be plugged in; the default merely shells out to a generic ``codex exec``.
+can be plugged in; the default merely shells out to a generic ``codex exec``
+that has to answer in the shape of ``review_schema.json``.
 
 Usage:
     python run_review_pipeline.py [--context PATH] [--skip-delay] [--dry-run] [--json]
@@ -77,7 +78,12 @@ DEFAULT_TRUNK_BRANCHES = ["main", "master"]
 # Reviewer provider seam. The command receives the review prompt on stdin and
 # returns the reviewer output on stdout. Override via failclosed.toml. The
 # default references a generic `codex exec`; no private plugin path is baked in.
-DEFAULT_REVIEWER_COMMAND = "codex exec --json -"
+# The schema makes the answer one JSON object, the form the gate can approve.
+# No --json here: that prints a stream of events, not the review. A list, not a
+# string, so that a space in the path of this clone does no harm.
+DEFAULT_REVIEWER_COMMAND = [
+    "codex", "exec", "--output-schema", str(SCRIPT_DIR / "review_schema.json"), "-",
+]
 
 # Seconds to wait for bot reviews to land before phase 1.
 DEFAULT_BOT_WAIT_SECONDS = 240
@@ -755,6 +761,18 @@ def main() -> None:
         _print_human(result)
 
 
+def _refusal_reason(phase: dict) -> str:
+    """Why a review phase was refused, for the human report ("" when it was not)."""
+    if phase.get("status") == "error":
+        return f", refused because {str(phase.get('error'))[:300]}"
+    if phase.get("status") != "parse_error":
+        return ""
+    parsed = phase["parsed_review"]
+    reason = (parsed["parse_warnings"] or ["fields are missing or malformed"])[0]
+    fields = f" ({', '.join(parsed['missing_fields'][:5])})" if parsed["missing_fields"] else ""
+    return f", refused because {reason[:300]}{fields}"
+
+
 def _print_human(result: dict) -> None:
     status = result.get("status", "unknown")
     branch = result.get("branch", "?")
@@ -778,7 +796,7 @@ def _print_human(result: dict) -> None:
         if pstatus == "ok":
             print(f"  {label}: verdict={p.get('verdict')}, findings={p.get('total_findings', 0)}, fixable={len(p.get('fixable_findings', []))}")
         else:
-            print(f"  {label}: {pstatus}")
+            print(f"  {label}: {pstatus}{_refusal_reason(p)}")
 
     # Fix requests
     fixes = result.get("fix_requests", [])

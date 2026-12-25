@@ -120,6 +120,28 @@ reported success, and carried the fields it must; anything else is
   checkbox such as `- [x] tests ran`, or a line that starts with a Markdown link,
   now blocks a text approval too.
 
+Two more defects, neither of which ever ended `MERGE_READY`:
+
+- **The default setup could never pass.** The default `reviewer_command` was
+  `codex exec --json -`, which prints a stream of events instead of a review, so
+  the gate refused every change and handed over no findings. The default is now
+  `codex exec --output-schema <this clone>/review_schema.json -`: Codex prints one
+  JSON object, a clean change reaches `MERGE_READY`, and a problem arrives as a
+  fix request. An event stream is still refused, whatever its messages say, and
+  the report now gives the reason (`review_not_event_stream`). Action needed: a
+  `failclosed.toml` copied from the earlier example holds the old command; delete
+  that line. The example no longer sets the key.
+- **Two kinds of output ended the tool with a traceback.** Very deeply nested JSON
+  and a number with thousands of digits (in JSON, or as the line number of a text
+  finding) are now refused as `parse_error`. Behavior change: JSON nested deeper
+  than 100 levels is refused on every Python version.
+
+### Changed
+
+- The report for people (without `--json`) says why a review was refused, for
+  example `Standard review: parse_error, refused because the output holds a number
+  with too many digits to read (readable_json)`.
+
 ### Added
 
 - **Three-way fix proof** (`three_way_proof.py`). A fix only counts when its

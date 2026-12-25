@@ -27,7 +27,8 @@ reviewer output passes through a hardened parser, and a gate **refuses to report
 `MERGE_READY`** when the output is:
 
 - unparseable (output that opens with `{` and is not valid JSON is not retried
-  as text),
+  as text; JSON nested deeper than 100 levels and a number with thousands of
+  digits count as unreadable),
 - schema-invalid (a required field is missing; a null, blank, or non-string
   verdict counts as missing, `findings` must be a list of objects, and a
   finding severity must be `critical`, `high`, `medium`, `low`, or the
@@ -84,8 +85,56 @@ text (at most one `Verdict:` line, and findings as `- [high] path:line title` at
 the start of a line), so any command that honors the contract works:
 
 ```toml
-reviewer_command = "codex exec --json -"
+reviewer_command = "/path/to/your-reviewer"
 ```
+
+### The default reviewer
+
+Without that key, failclosed runs the Codex CLI:
+
+```sh
+codex exec --output-schema <this clone>/review_schema.json -
+```
+
+[`review_schema.json`](review_schema.json) asks for one JSON object with a
+verdict and a list of findings, and Codex prints only that object on stdout. Two
+answers of Codex CLI 0.180.0, the second one shortened. A corrected typo in a
+docstring:
+
+```json
+{"verdict":"pass","findings":[]}
+```
+
+Both review passes answered like this, and the status was `MERGE_READY`. An
+average that divides by `len(values) - 1`:
+
+```json
+{"verdict":"fix","findings":[{"severity":"high","file":"calc.py","line_start":6,"title":"Average divides by one fewer element","body":"...","recommendation":"Divide by `len(values)` ..."}]}
+```
+
+The status was `FINDINGS_REMAIN`, with the finding in `fix_requests`.
+
+The default used to be `codex exec --json -`, and it could never pass. `--json`
+prints a stream of events, one JSON object per line, with the review inside one
+of them:
+
+```text
+{"type":"thread.started","thread_id":"..."}
+{"type":"turn.started"}
+...
+{"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"**Verdict: pass**\n\nNo correctness bugs, ...","phase":"final_answer"}}
+{"type":"turn.completed","usage":{...}}
+```
+
+The gate refuses every such stream, because it also carries tool results, and
+with them text from the code under review. **If you copied `failclosed.toml.example` before this
+change, delete the `reviewer_command` line from your `failclosed.toml`.** The
+report names the reason: `review_not_event_stream`.
+
+The default needs `codex` on the `PATH`, signed in, with the `--output-schema`
+option. If it is missing or fails, the gate stays closed.
+
+### Answers in JSON
 
 A JSON approval (`pass` or `approve`) counts only when it is the whole answer.
 Whitespace around it is fine, and so is one code fence that holds only that
@@ -97,9 +146,9 @@ out. A verdict object that does not approve is still read out of prose (exactly
 one verdict object, the first JSON object, with no text verdict or finding
 markers beside it), because it blocks anyway.
 
-The built-in prompt asks for a verdict and findings, not for JSON. If your
-reviewer answers in JSON with a sentence around it, add the instruction yourself
-with a small wrapper command:
+The built-in prompt asks for a verdict and findings, not for JSON; with the
+default reviewer the schema does that. If another reviewer answers in JSON with a
+sentence around it, add the instruction yourself with a small wrapper command:
 
 ```sh
 #!/bin/sh
@@ -130,8 +179,8 @@ The product is not the reviewer. The product is the gate that distrusts it.
 
 > **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Get this merge-admission gate by cloning `https://github.com/OrionArchitekton/failclosed` (`git clone`), then run it from the clone with `python run_review_pipeline.py --context ctx.json --json` as shown below. Installable packaging is not supported yet.
 
-Requires Python 3.9+ and the `gh` CLI (authenticated). Reviewer overrides via
-`failclosed.toml` require Python 3.11+.
+Requires Python 3.9+, the `gh` CLI (authenticated) and, for the default reviewer,
+the Codex CLI. Reviewer overrides via `failclosed.toml` require Python 3.11+.
 
 ```bash
 git clone https://github.com/OrionArchitekton/failclosed
@@ -187,7 +236,9 @@ the limits known today; there may be others.
 - **Only the verdict and the findings of a JSON approval are read.** A `pass`
   that reports a problem in its summary, in an extra key such as `blockers`, or
   in a second verdict nested inside it still counts as an approval. So does one
-  whose finding below `fix_threshold` describes a serious problem in words.
+  whose finding below `fix_threshold` describes a serious problem in words. The
+  schema of the default reviewer has no place for a summary or an extra key, but
+  the gate does not check an answer against that schema.
 - **A verdict or finding in any other form than the documented ones is not
   seen.** Beside a `Verdict: pass` line, a numbered `1. [critical] ...`, a
   `Final verdict: fix`, a full-width colon, or a YAML list of findings does not

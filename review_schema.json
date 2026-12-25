@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "findings"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "fix"],
+      "description": "pass only when nothing in the change needs to be fixed before it is merged"
+    },
+    "findings": {
+      "type": "array",
+      "description": "one entry for each problem; an empty list when there is nothing to report",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line_start", "title", "body", "recommendation"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+          "file": {"type": ["string", "null"], "description": "path inside the repository"},
+          "line_start": {"type": ["integer", "null"]},
+          "title": {"type": "string"},
+          "body": {"type": "string"},
+          "recommendation": {"type": "string"}
+        }
+      }
+    }
+  }
+}

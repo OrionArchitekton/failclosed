@@ -66,6 +66,14 @@ def parse_codex_review(output: str) -> Dict[str, Any]:
             "unique_keys",
             f"a JSON object repeats the key {exc.args[0]!r}; refusing to pick a value",
         )
+    except RecursionError:
+        return _refused_extraction(
+            "readable_json", "the output holds JSON that is nested too deeply to read")
+    except ValueError:
+        # Not a syntax error, those never get here: Python does not convert a
+        # number with thousands of digits.
+        return _refused_extraction(
+            "readable_json", "the output holds a number with too many digits to read")
 
     return _unparseable_result(["no parseable JSON object found"])
 
@@ -96,6 +104,8 @@ def _try_parse_strict_json(output: str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(data, dict):
         return None
+    if _is_stream_event(data):
+        return _refused_event_stream()
     return _validate_and_finalize(data, parse_path="strict_json")
 
 
@@ -145,6 +155,9 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
     if not objects:
         return None
 
+    if _is_stream_event(objects[0]):
+        return _refused_event_stream()
+
     candidates = sum(1 for obj in objects if "verdict" in obj)
     if candidates > 1:
         return _refused_extraction(
@@ -190,6 +203,34 @@ def _try_extract_json(output: str) -> Optional[Dict[str, Any]]:
     return result
 
 
+def _is_stream_event(obj: dict) -> bool:
+    """True for one line of the event stream that `codex exec --json` prints.
+
+    Only an object without a verdict counts. Such an object at the start of the
+    output never led to an approval, so this names a refusal, it adds no way in.
+    """
+    kind = obj.get("type")
+    return (
+        "verdict" not in obj
+        and isinstance(kind, str)
+        and kind.startswith(("thread.", "turn.", "item."))
+    )
+
+
+def _refused_event_stream() -> Dict[str, Any]:
+    """The stream is refused whole, even when its last message is an approval.
+
+    It also carries tool results, so text from the code under review, and
+    several messages. Which one is the review is for the reviewer command to
+    say, by printing only that one.
+    """
+    return _refused_extraction(
+        "review_not_event_stream",
+        "the output is a stream of events, not a review. Take "
+        "--json out of reviewer_command, or leave the key out to use the default",
+    )
+
+
 def _is_lone_code_fence(outside: List[str]) -> bool:
     """True when one code fence, bare or marked json, is all the text there is.
 
@@ -216,8 +257,10 @@ def _has_text_verdict_evidence(text: str) -> bool:
     )
 
 
-def _refused_extraction(missing_field: str, warning: str) -> Dict[str, Any]:
-    """An extraction refused as ambiguous.
+def _refused_extraction(
+    missing_field: str, warning: str, parse_path: str = "json_extracted"
+) -> Dict[str, Any]:
+    """An output refused as ambiguous or unreadable.
 
     parseable=True with schema_valid=False makes the pipeline report
     parse_error directly. parseable=False would send the output on to the
@@ -228,7 +271,7 @@ def _refused_extraction(missing_field: str, warning: str) -> Dict[str, Any]:
         "verdict": None,
         "findings": [],
         "parseable": True,
-        "parse_path": "json_extracted",
+        "parse_path": parse_path,
         "schema_valid": False,
         "missing_fields": [missing_field],
         "parse_warnings": [warning],
@@ -271,8 +314,32 @@ def _canonical_severity(severity: Any) -> Optional[str]:
     return key if key in SEVERITY_LEVELS else None
 
 
+# A review needs three levels: the object, its findings, one finding.
+_MAX_NESTING = 100
+
+
+def _nested_too_deeply(data: dict) -> bool:
+    """True when objects and lists go deeper than _MAX_NESTING, level by level."""
+    level: List[Any] = [data]
+    for _ in range(_MAX_NESTING):
+        level = [
+            child
+            for item in level
+            for child in (item.values() if isinstance(item, dict) else item)
+            if isinstance(child, (dict, list))
+        ]
+        if not level:
+            return False
+    return True
+
+
 def _validate_and_finalize(data: dict, *, parse_path: str) -> Dict[str, Any]:
     """Validate JSON shape against the contract; return canonical result."""
+    if _nested_too_deeply(data):
+        # How much the decoder reads before it gives up depends on the Python
+        # version. Some read more than the report can then be written with.
+        raise RecursionError
+
     missing: List[str] = []
     parse_warnings: List[str] = []
 
@@ -518,7 +585,15 @@ def parse_native_review_stdout(stdout: str) -> Dict[str, Any]:
         severity = m.group(1).lower()
         severity = _P_LEVEL_SEVERITY.get(severity, severity)
         rest = m.group("rest") or ""
-        file, line, body = _split_file_from_body(rest)
+        try:
+            file, line, body = _split_file_from_body(rest)
+        except ValueError:
+            # Python does not convert a number with thousands of digits.
+            return _refused_extraction(
+                "readable_line_number",
+                "a finding has a line number with too many digits to read",
+                parse_path="native_text",
+            )
         findings.append({
             "severity": severity,
             "file": file,
