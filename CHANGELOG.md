@@ -4,7 +4,31 @@ All notable changes to failclosed are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may carry
 behavior changes).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-26
+
+### What changes for you
+
+- **The default setup works.** In 0.2.0 the gate refused every review of the default
+  reviewer, good or bad, and when Codex could not start it reported `MERGE_READY`.
+  To do: delete the line `reviewer_command = "codex exec --json -"` from a
+  `failclosed.toml` that you copied from an earlier example. With that line the gate
+  still refuses everything.
+- **Wrong approvals are closed.** In 0.2.0 each of the 18 kinds under "Fixed" could
+  end in `MERGE_READY` for a change that the reviewer had not approved or never saw,
+  or whose bot threads could not be read. To do: do not use 0.2.0 or earlier to
+  authorize automated merges, and look again at what they approved, where that matters.
+- **The exit code says whether the gate is open:** 0 only for `MERGE_READY`, 3 for
+  `BOTS_PENDING`, 1 for every other status. In 0.2.0 it was 0 for every finished run.
+  To do: change scripts that take any code but 0 for a crash.
+- **Some runs that ended in `MERGE_READY` are refused now:** a pull request from a
+  fork, a commit without exactly one open pull request, an empty change, a branch name
+  that 100 or more open pull requests share, `--dry-run`, an empty `reviewer_command`,
+  a JSON approval with any other text around it, a text approval beside a line that
+  opens with a bracketed word such as `- [x]`, and a `fix` verdict whose findings all
+  sit below `fix_threshold`.
+- **The reviewer works in a temporary worktree at exactly the commit in `sha`.** Open
+  edits in your checkout are not part of the review.
+- **New:** `three_way_proof.py` checks that a bug fix has a test that fails without it.
 
 ### Fixed
 
@@ -124,8 +148,8 @@ reported success, and carried the fields it must; anything else is
   context beside it, unchecked. A stale local branch, a push during the review,
   an open edit in your checkout, or a worktree that could not be created (the
   review then read whatever was checked out) could each end in `MERGE_READY` for
-  the wrong commit. Only a `reviewer_command` of your own could get there, because
-  the old default never passed. Both passes now read exactly the commit in `sha`,
+  the wrong commit. With the old default, which never passed a review, that happened
+  only when Codex could not start. Both passes now read exactly the commit in `sha`,
   each in a temporary worktree of its own, and the report names the full id.
   Behavior change: a `sha` that is missing, not a commit id, ambiguous or unknown
   (after one fetch of the branch) blocks, and so does a worktree that cannot be
@@ -148,7 +172,7 @@ Two more defects, neither of which ever ended `MERGE_READY`:
 
 - **The default setup could never pass.** The default `reviewer_command` was
   `codex exec --json -`, which prints a stream of events instead of a review, so
-  the gate refused every change and handed over no findings. The default is now
+  the gate refused every review and handed over no findings. The default is now
   `codex exec --output-schema <this clone>/review_schema.json -`: Codex prints one
   JSON object, a clean change reaches `MERGE_READY`, and a problem arrives as a
   fix request. An event stream is still refused, whatever its messages say, and
@@ -255,5 +279,6 @@ code — run an LLM reviewer through a command seam, hardened-parse the output, 
 refuse `MERGE_READY` on unparseable, schema-invalid, or self-contradictory
 verdicts.
 
+[0.3.0]: https://github.com/OrionArchitekton/failclosed/releases/tag/v0.3.0
 [0.2.0]: https://github.com/OrionArchitekton/failclosed/releases/tag/v0.2.0
 [0.1.0]: https://github.com/OrionArchitekton/failclosed/releases/tag/v0.1.0

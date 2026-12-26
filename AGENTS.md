@@ -5,7 +5,7 @@
 failclosed is fail-closed merge admission control for agent-written code: it
 runs an LLM reviewer through a configurable command seam, hardened-parses the
 output, and refuses to report `MERGE_READY` when the verdict is unparseable,
-schema-invalid, or self-contradictory. v0.1 runs from a clone
+schema-invalid, or self-contradictory. It runs from a clone
 (`python run_review_pipeline.py --context ctx.json --json`); packaging into an
 installable distribution is a tracked follow-up.
 
