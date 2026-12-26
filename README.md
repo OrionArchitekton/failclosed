@@ -128,8 +128,8 @@ of them:
 ```
 
 The gate refuses every such stream, because it also carries tool results, and
-with them text from the code under review. **If you copied `failclosed.toml.example` before this
-change, delete the `reviewer_command` line from your `failclosed.toml`.** The
+with them text from the code under review. **If you copied `failclosed.toml.example` before
+0.3.0, delete the `reviewer_command` line from your `failclosed.toml`.** The
 report names the reason: `review_not_event_stream`.
 
 The default needs `codex` on the `PATH`, signed in, with the `--output-schema`
@@ -197,6 +197,11 @@ JSON
 
 python run_review_pipeline.py --context ctx.json --json
 ```
+
+`repo_root` is your local clone of the repository under review, and its remote
+`origin` has to be that repository on GitHub. A run takes minutes: with the default
+settings the tool first waits 240 seconds for review bots (`bot_wait_seconds`), then
+the reviewer runs twice (once with `adversarial_review` off).
 
 The exit code says whether the gate is open, with and without `--json`:
 
@@ -303,6 +308,8 @@ the limits known today; there may be others.
   contributor. A fork can have the same branch name and the same commit as the
   repository itself, and the tool cannot tell yet that the fork is meant. When
   both have an open pull request, the one of the repository itself counts.
+- **A finding cannot be declined.** The tool has no way to say that a finding is
+  wrong. A person decides that, and merges without the gate.
 - **A base branch that is rewritten after the report is not noticed.** The tool
   reads the base branch at the start and at the end of a run, not when you merge.
 

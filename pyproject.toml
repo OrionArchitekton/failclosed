@@ -1,6 +1,6 @@
 [project]
 name = "failclosed"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fail-closed merge admission control for agent-written code: run an LLM reviewer, distrust its verdict, refuse MERGE_READY on unparseable or self-contradictory output."
 readme = "README.md"
 requires-python = ">=3.9"
