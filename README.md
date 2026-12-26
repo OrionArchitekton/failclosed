@@ -198,6 +198,29 @@ JSON
 python run_review_pipeline.py --context ctx.json --json
 ```
 
+The exit code says whether the gate is open, with and without `--json`:
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The status is `MERGE_READY`. No other status ends with 0. |
+| `1` | Any other status: do not merge. A usage error ends with 2, and a crash never with 0. |
+| `3` | `BOTS_PENDING`: too early to tell, run it again later. |
+
+So a merge can depend on it:
+
+```bash
+python run_review_pipeline.py --context ctx.json --json > report.json &&
+  sha=$(python -c 'import json; print(json.load(open("report.json"))["sha"])') &&
+  gh pr merge 123 --repo you/your-repo --merge --match-head-commit "$sha"
+```
+
+Do not put a pipe such as `| tee report.json` in there without `set -o pipefail`:
+the shell would then look at the exit code of `tee`.
+
+**Earlier versions, 0.2.0 among them, end with 0 after every finished run, also when
+the gate is closed.** There, `... && gh pr merge` merges every change. Read `status`
+in the JSON report instead, and merge only when it is `MERGE_READY`.
+
 `--dry-run` runs without running the reviewer or resolving threads, so it never
 reports `MERGE_READY`. `--non-blocking`
 returns `BOTS_PENDING` immediately when the push is younger than the bot-wait
@@ -230,8 +253,9 @@ and so does one whose base branch was rewritten (a force push).
 Write the context JSON from a `post-push` git hook or a GitHub Action after a
 push to a PR branch, then invoke failclosed. The deterministic status is the
 signal a merge gate consumes: `MERGE_READY` is the only status that clears the
-gate. Merge with the commit that the report names, so that a later push is not
-merged along with it: `gh pr merge --match-head-commit <sha>`.
+gate, and the only one with exit code 0. Merge with the commit that the report
+names, so that a later push is not merged along with it:
+`gh pr merge --match-head-commit <sha>`.
 
 ## Configuration
 
