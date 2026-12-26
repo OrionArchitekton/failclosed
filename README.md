@@ -222,9 +222,10 @@ When nothing was merged, `cat <<< "$report"` shows why. Do not put a pipe such a
 `| tee report.json` behind the first command without `set -o pipefail`: the shell
 would then look at the exit code of `tee`.
 
-**Earlier versions, 0.2.0 among them, end with 0 after every finished run, also when
-the gate is closed.** There, `... && gh pr merge` merges every change. Read `status`
-in the JSON report instead, and merge only when it is `MERGE_READY`.
+**Do not use v0.2.0 to authorize automated merges.** This version can return exit
+code 0 when the gate is closed and can incorrectly report `MERGE_READY`. Upgrade to
+v0.3.0 before relying on automated merge decisions. Until then, disable automated
+merging and review changes manually.
 
 `--dry-run` runs without running the reviewer or resolving threads, so it never
 reports `MERGE_READY`. `--non-blocking`
