@@ -134,12 +134,14 @@ reported success, and carried the fields it must; anything else is
   The reviewer was not told the base either, so for a pull request into a release
   branch it could compare with the trunk and miss changes. And the pull request
   was the first one that `gh` listed for the branch name, which could be one from a
-  fork or one about another commit. Now it is the open one whose head is the
-  reviewed commit: without exactly one the gate stays closed, and no thread of any
-  pull request is read or answered. Both passes get the base commit that GitHub
-  names for it, and the report names it too (`base`, `base_sha`). An empty change
-  and one without a common history with the base block. So does a pull request that
-  is closed, pushed to or retargeted during the review. Git replacement refs, which
+  fork or one about another commit. Now it is the open one of the repository itself
+  whose head is the reviewed commit: without exactly one the gate stays closed, and
+  no thread of any pull request is read or answered. Both passes compare with its
+  base branch as it is on GitHub at that moment, and the report names that commit
+  too (`base`, `base_sha`). An empty change and one without a common history with
+  the base block. So does a pull request that is closed, pushed to or retargeted
+  during the review, and one whose base branch is rewritten or deleted during the
+  review; a base branch that only moves on does not block. Git replacement refs, which
   can show other files under the same commit id, are switched off for the review.
 
 Two more defects, neither of which ever ended `MERGE_READY`:
@@ -168,7 +170,8 @@ Two more defects, neither of which ever ended `MERGE_READY`:
   `parse_error`. They used to pass into the report, which was then not valid JSON.
 - The review prompt names the commit, its branch, the base and the `git diff`
   command that shows the change.
-- `gh` 2.63 or later is required, for the base commit of a pull request.
+- Behavior change: a pull request from a fork is refused, with that reason in the
+  report. So is one whose branch name 100 or more open pull requests share.
 - The tool waits for the review bots before it looks up the pull request, so that
   GitHub has time to show the push there.
 - What the tool fetches moves no branch, tag or `FETCH_HEAD` of your clone.

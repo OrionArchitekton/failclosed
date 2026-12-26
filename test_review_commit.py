@@ -63,6 +63,7 @@ class Setup:
         self.repo, self.other = tmp_path / "repo", tmp_path / "other"
         self.worktrees, self.log = tmp_path / "worktrees", tmp_path / "log.jsonl"
         self.gh_answer = tmp_path / "pull_requests.json"
+        self.github = tmp_path / "origin.git"  # the repository that gh answers about
         git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
         git(tmp_path, "init", "-q", "-b", "main", "repo")
         git(self.repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
@@ -76,18 +77,32 @@ class Setup:
         self.fake_gh([self.pr()])
 
     def pr(self, **fields) -> dict:
-        """An open pull request of a branch named feature-x, as gh describes it."""
+        """An open pull request of a branch named feature-x, as gh describes it.
+
+        `baseRefOid` is what GitHub noted down some time ago, not the base branch as it is.
+        """
         return {"number": 7, "baseRefName": "main", "baseRefOid": self.trunk,
-                "headRefOid": self.old, **fields}
+                "headRefOid": self.old, "isCrossRepository": False, **fields}
 
     def fake_gh(self, pull_requests: list, exit_code: int = 0) -> None:
-        """A `gh` on the PATH: answers from a file, only the fields asked for, up to --limit."""
+        """A `gh` on the PATH.
+
+        `gh pr list` answers from a file, only the fields asked for, up to --limit.
+        `gh api` reads a branch of the repository `self.github` as it is at that moment.
+        """
         self.gh_answer.write_text(json.dumps(pull_requests))
         gh = self.tmp / "bin" / "gh"
         gh.parent.mkdir(exist_ok=True)
         gh.write_text(
-            f"#!{sys.executable}\nimport json, sys\n"
+            f"#!{sys.executable}\nimport json, subprocess, sys, urllib.parse\n"
             "option = lambda name: sys.argv[sys.argv.index(name) + 1]\n"
+            "if sys.argv[1] == 'api':\n"
+            "    assert option('--jq') == '.object.sha'\n"
+            "    repository, ref = sys.argv[2].split('/git/ref/')\n"
+            "    assert repository == 'repos/{owner}/{repo}'\n"
+            f"    found = subprocess.run(['git', '--git-dir', {str(self.github)!r}, 'rev-parse', '--verify',\n"
+            "        'refs/' + urllib.parse.unquote(ref)], capture_output=True, text=True)\n"
+            "    sys.exit('gh: Not Found (HTTP 404)' if found.returncode else print(found.stdout.strip()))\n"
             f"prs = json.load(open({str(self.gh_answer)!r}))[:int(option('--limit'))]\n"
             "print(json.dumps([{k: pr[k] for k in option('--json').split(',')} for pr in prs]))\n"
             f"sys.exit({exit_code})\n")
@@ -99,6 +114,21 @@ class Setup:
         later = self.tmp / "later.json"
         later.write_text(json.dumps(pull_requests))
         return f"cp '{later}' '{self.gh_answer}'"
+
+    def setting_main(self, commit_id: str | None) -> str:
+        """A command after which main on GitHub is at this commit, or gone."""
+        change = f"refs/heads/main {commit_id}" if commit_id else "-d refs/heads/main"
+        return f"git --git-dir '{self.github}' update-ref {change}"
+
+    def set_main(self, commit_id: str | None) -> None:
+        subprocess.run(self.setting_main(commit_id), shell=True, check=True)
+
+    def push_unrelated(self) -> str:
+        """A commit on origin that shares no history with the others."""
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        unrelated = git(self.repo, "commit-tree", "-m", "no common history", tree)
+        git(self.repo, "push", "-q", "origin", f"{unrelated}:refs/heads/unrelated")
+        return unrelated
 
     def refs(self) -> str:
         assert not (self.repo / ".git" / "FETCH_HEAD").exists()
@@ -273,8 +303,12 @@ def test_replacement_of_the_commit_is_not_what_gets_reviewed(setup):
 
 def test_change_is_compared_with_the_base_commit_of_the_pull_request(setup):
     # The pull request goes to release/1, which lacks what main has since the root.
-    # Here and on origin, a fork say, a branch of that name has the change already.
-    setup.fake_gh([setup.pr(baseRefName="release/1", baseRefOid=setup.root)])
+    # Here and on origin, which is another repository than the one of the pull
+    # request, a branch of that name has the change already.
+    setup.github = setup.tmp / "upstream.git"
+    git(setup.tmp, "clone", "-q", "--bare", str(setup.tmp / "origin.git"), "upstream.git")
+    git(setup.github, "branch", "release/1", setup.root)
+    setup.fake_gh([setup.pr(baseRefName="release/1")])
     git(setup.repo, "branch", "release/1", setup.old)
     git(setup.repo, "push", "-q", "origin", "release/1")
     report = setup.run(sha=setup.old)
@@ -314,6 +348,37 @@ def test_same_branch_name_in_a_fork_does_not_matter(setup):
     assert setup.threads_read_of == [7, 7]
 
 
+def test_pull_request_from_a_fork_beside_ours_does_not_count(setup):
+    # The same commit under the same branch name, in a fork and in the repository itself.
+    setup.fake_gh([setup.pr(number=8, baseRefName="other", isCrossRepository=True), setup.pr()])
+    report = setup.run(sha=setup.old)
+    assert (report["status"], report["pr_number"], report["base"]) == ("MERGE_READY", 7, "main")
+    assert setup.threads_read_of == [7, 7]
+
+
+@pytest.mark.parametrize("ours", [[], [{"headRefOid": "0123456789" * 4}]], ids=["alone", "ours has moved on"])
+def test_pull_request_from_a_fork_is_refused_by_that_name(setup, capsys, ours):
+    fork = setup.pr(number=8, isCrossRepository=True)
+    setup.fake_gh([*(setup.pr(**fields) for fields in ours), fork])
+    report = setup.run(sha=setup.old)
+    assert_refused(report, "pull request #8 comes from a fork")
+    assert "no open pull request" not in report["phases"]["2_standard"]["error"]
+    assert setup.passes() == []
+    assert setup.threads_read_of == []
+    rrp._print_human(report)
+    assert "#8 comes from a fork" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("total", [100, 101])
+def test_list_that_may_be_cut_off_proves_no_single_pull_request(setup, total):
+    others = [setup.pr(number=n, headRefOid=f"{n:040}") for n in range(1000, 1000 + total - 2)]
+    # The last one is about the same commit. gh shows it only within the limit.
+    setup.fake_gh([setup.pr(), *others, setup.pr(number=8, baseRefName="release/1")])
+    assert_refused(setup.run(sha=setup.old), "100")
+    assert setup.passes() == []
+    assert setup.threads_read_of == []
+
+
 def test_pull_request_is_looked_up_after_the_wait(setup):
     setup.fake_gh([setup.pr(headRefOid=setup.trunk)])  # GitHub does not show the push yet
     waited = []
@@ -329,7 +394,6 @@ def test_pull_request_is_looked_up_after_the_wait(setup):
 
 def test_missing_base_commit_is_fetched_without_moving_a_ref(setup):
     base = setup.push_newer_base()
-    setup.fake_gh([setup.pr(baseRefOid=base)])
     before = setup.refs()
     report = setup.run(sha=setup.old)
     assert (report["status"], report["base_sha"]) == ("MERGE_READY", base)
@@ -338,7 +402,7 @@ def test_missing_base_commit_is_fetched_without_moving_a_ref(setup):
 
 def test_dry_run_moves_no_ref(setup):
     newer, base = setup.push_newer(), setup.push_newer_base()
-    setup.fake_gh([setup.pr(headRefOid=newer, baseRefOid=base)])
+    setup.fake_gh([setup.pr(headRefOid=newer)])
     before = setup.refs()
     report = setup.run(sha=newer, dry_run=True)
     assert report["phases"]["2_standard"]["status"] == "dry_run"
@@ -347,22 +411,50 @@ def test_dry_run_moves_no_ref(setup):
 
 
 def test_base_commit_that_origin_does_not_have_is_an_error(setup):
-    setup.fake_gh([setup.pr(baseRefOid="0123456789" * 4)])
+    git(setup.tmp, "clone", "-q", "--bare", str(setup.tmp / "origin.git"), "upstream.git")
+    git(setup.other, "checkout", "-q", "main")
+    commit(setup.other, "only upstream")
+    git(setup.other, "push", "-q", str(setup.tmp / "upstream.git"), "main")
+    setup.github = setup.tmp / "upstream.git"
+    setup.fake_gh([setup.pr()])
     assert_refused(setup.run(sha=setup.old), "git fetch failed")
     assert setup.passes() == []
 
 
 @pytest.mark.parametrize("base", ["old", "unrelated"])
 def test_nothing_to_compare_is_not_a_pass(setup, base):
-    tree = git(setup.repo, "rev-parse", "HEAD^{tree}")
-    unrelated = git(setup.repo, "commit-tree", "-m", "no common history", tree)
     base_commit, reason = {
         "old": (setup.old, "nothing to review"),
-        "unrelated": (unrelated, "no merge base"),
+        "unrelated": (setup.push_unrelated(), "no merge base"),
     }[base]
-    setup.fake_gh([setup.pr(baseRefOid=base_commit)])
+    setup.set_main(base_commit)
     assert_refused(setup.run(sha=setup.old), reason)
     assert setup.passes() == []
+
+
+def test_base_branch_that_is_gone_is_an_error(setup):
+    setup.set_main(None)
+    assert_refused(setup.run(sha=setup.old), "git/ref/heads/main failed: gh: Not Found")
+    assert setup.passes() == []
+
+
+def test_answer_without_a_commit_id_for_the_base_is_an_error(setup):
+    # An empty name would make git compare with HEAD.
+    gh = setup.tmp / "bin" / "gh"
+    gh.write_text(gh.read_text().replace("print(found.stdout.strip())", "print('')"))
+    assert_refused(setup.run(sha=setup.old), "no commit id for the base branch main")
+    assert setup.passes() == []
+
+
+def test_base_branch_that_was_rolled_back_is_read_as_it_is(setup):
+    # GitHub still names the old base commit. The merge would bring "trunk" back.
+    setup.set_main(setup.root)
+    report = setup.run(sha=setup.old)
+    assert (report["status"], report["base_sha"]) == ("MERGE_READY", setup.root)
+    passes = setup.passes()
+    assert len(passes) == 2
+    for p in passes:
+        assert f"git diff {setup.root}...{setup.old}" in p["prompt"]
 
 
 @pytest.mark.parametrize("change, reason", [
@@ -384,9 +476,34 @@ def test_pull_request_that_changes_during_the_review_is_not_approved(setup, caps
 
 
 def test_base_branch_that_only_moves_on_does_not_undo_the_approval(setup):
-    moved = setup.changing_to([setup.pr(baseRefOid="0123456789" * 4)])
-    report = setup.run(sha=setup.old, extra=moved)
+    newer_base = setup.push_newer_base()
+    setup.set_main(setup.trunk)
+    before = setup.refs()
+    report = setup.run(sha=setup.old, extra=setup.setting_main(newer_base))
     assert (report["status"], report["base_sha"]) == ("MERGE_READY", setup.trunk)
+    assert git(setup.github, "rev-parse", "main") == newer_base
+    assert setup.refs() == before
+
+
+@pytest.mark.parametrize("base, reason", [
+    ("rolled back", "the base branch main changed during the review"),
+    ("has a part of the change", "the base branch main changed during the review"),
+    ("has another history", "no merge base"),
+    ("gone", "git/ref/heads/main failed: gh: Not Found"),
+])
+def test_comparison_that_changes_during_the_review_is_not_approved(setup, capsys, base, reason):
+    newer = setup.push_newer()
+    setup.fake_gh([setup.pr(headRefOid=newer)])
+    later = {"rolled back": setup.root, "has a part of the change": setup.old,
+             "has another history": setup.push_unrelated(), "gone": None}[base]
+    report = setup.run(sha=newer, extra=setup.setting_main(later))
+    assert len(setup.passes()) == 2
+    assert report["status"] == "FINDINGS_REMAIN"
+    assert report["phases"]["3_adversarial"]["verdict"] == "pass"
+    assert report["phases"]["5_final_sweep"]["status"] == "error"
+    assert reason in report["phases"]["5_final_sweep"]["error"]
+    rrp._print_human(report)
+    assert reason in capsys.readouterr().out
 
 
 def test_failed_worktree_never_falls_back_to_the_checkout_of_the_user(setup):

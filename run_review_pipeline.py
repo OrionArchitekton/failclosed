@@ -47,6 +47,7 @@ import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 # ---------------------------------------------------------------------------
 # Resolve sibling imports
@@ -166,25 +167,45 @@ def _reviewer_argv(reviewer_command: Any) -> list:
 # PR resolution
 # ---------------------------------------------------------------------------
 
+# gh returns no more pull requests than this and does not say that it left some out.
+PR_LIST_LIMIT = 100
+
+
+def _gh(repo_root: str, *args: str) -> str:
+    """Run gh in `repo_root` and return its output; RuntimeError when it fails."""
+    result = subprocess.run(["gh", *args], capture_output=True, text=True, cwd=repo_root)
+    if result.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:2])} failed: {result.stderr.strip()[-300:]}")
+    return result.stdout.strip()
+
+
 def resolve_pr(repo_root: str, branch: str, commit: str) -> dict:
     """The one open PR whose head is `commit`; RuntimeError without exactly one.
 
-    The branch name only narrows the search: a fork can have a branch of that
-    name, and after another push the PR is about another commit.
+    The branch name only narrows the search: after another push the PR is about
+    another commit. A PR from a fork never counts, since it can have the same
+    branch name and the same commit. `baseCommit` is the base branch as it is now,
+    in the repository of the PR: `baseRefOid` can be an older commit, and
+    origin can be another repository.
     """
-    result = subprocess.run(
-        ["gh", "pr", "list", "--head", branch, "--limit", "100",
-         "--json", "number,baseRefName,baseRefOid,headRefOid"],
-        capture_output=True,
-        text=True,
-        cwd=repo_root,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"gh pr list failed: {result.stderr.strip()[-300:]}")
-    prs = [pr for pr in json.loads(result.stdout) if pr["headRefOid"] == commit]
+    listed = json.loads(_gh(
+        repo_root, "pr", "list", "--head", branch, "--limit", str(PR_LIST_LIMIT),
+        "--json", "number,baseRefName,headRefOid,isCrossRepository"))
+    if len(listed) >= PR_LIST_LIMIT:
+        raise RuntimeError(
+            f"{PR_LIST_LIMIT} or more open pull requests from branches named {branch}: the list may be cut off")
+    matching = [pr for pr in listed if pr["headRefOid"] == commit]
+    prs = [pr for pr in matching if pr["isCrossRepository"] is False]
+    if matching and not prs:
+        raise RuntimeError(f"pull request #{matching[0]['number']} comes from a fork, which is not supported")
     if len(prs) != 1:
         raise RuntimeError(f"{len(prs) or 'no'} open pull requests with the head commit {commit}")
-    return prs[0]
+    base = prs[0]["baseRefName"]
+    base_commit = _gh(repo_root, "api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{quote(base)}",
+                      "--jq", ".object.sha")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base_commit):
+        raise RuntimeError(f"no commit id for the base branch {base}")
+    return {**prs[0], "baseCommit": base_commit}
 
 
 # ---------------------------------------------------------------------------
@@ -282,14 +303,18 @@ def _resolve_commit(repo_root: str, sha: Any, branch: str) -> str:
     raise RuntimeError(f"commit {sha} is unknown or ambiguous, also after a fetch of {branch}")
 
 
-def _check_comparison(repo_root: str, base_commit: str, commit: str) -> None:
-    """RuntimeError unless `commit` adds a change to its base that git can show."""
+def _check_comparison(repo_root: str, base_commit: str, commit: str) -> List[str]:
+    """The merge bases, on which the reviewed change depends.
+
+    RuntimeError unless `commit` adds a change to its base that git can show.
+    """
     try:
         _git(repo_root, "cat-file", "-e", f"{base_commit}^{{commit}}")
     except RuntimeError:
         _fetch(repo_root, base_commit)
     if not _git(repo_root, "diff", "--name-only", f"{base_commit}...{commit}"):
         raise RuntimeError(f"nothing to review: {commit} adds no change to its base {base_commit}")
+    return sorted(_git(repo_root, "merge-base", "--all", base_commit, commit).split())
 
 
 @contextmanager
@@ -476,7 +501,7 @@ def phase5_final_sweep(
     """Phase 5: Final bot thread sweep after all fixes, then a last look at the PR.
 
     An error unless `commit` is still the head of the same open PR into the same
-    base branch. The base branch itself may have moved on.
+    base branch, with the same merge base. The base branch itself may have moved on.
     """
     print("[phase5] Running final bot thread sweep...", file=sys.stderr)
     try:
@@ -488,6 +513,9 @@ def phase5_final_sweep(
         if (now["number"], now["baseRefName"]) != (pr["number"], pr["baseRefName"]):
             raise RuntimeError(
                 f"the pull request changed during the review: now #{now['number']} into {now['baseRefName']}")
+        if _check_comparison(repo_root, now["baseCommit"], commit) != pr.get("mergeBases"):
+            raise RuntimeError(
+                f"the base branch {pr['baseRefName']} changed during the review: the commit now has another merge base")
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -606,7 +634,7 @@ def run_pipeline(
     try:
         commit = _resolve_commit(repo_root, sha, branch)
         pr = resolve_pr(repo_root, branch, commit)
-        _check_comparison(repo_root, pr["baseRefOid"], commit)
+        pr["mergeBases"] = _check_comparison(repo_root, pr["baseCommit"], commit)
     except Exception as e:
         no_review = {"status": "error", "error": str(e)}
         print(f"[pipeline] No review of branch {branch}: {e}", file=sys.stderr)
@@ -616,7 +644,7 @@ def run_pipeline(
         "branch": branch,
         "sha": commit or sha,
         "base": pr.get("baseRefName"),
-        "base_sha": pr.get("baseRefOid"),
+        "base_sha": pr.get("baseCommit"),
         "pr_number": pr.get("number"),
         "phases": {},
     }
@@ -663,7 +691,7 @@ def run_pipeline(
         config=config,
         commit=commit,
         base=pr["baseRefName"],
-        base_commit=pr["baseRefOid"],
+        base_commit=pr["baseCommit"],
         branch=branch,
         review_type="review",
         dry_run=dry_run,
@@ -688,7 +716,7 @@ def run_pipeline(
         config=config,
         commit=commit,
         base=pr["baseRefName"],
-        base_commit=pr["baseRefOid"],
+        base_commit=pr["baseCommit"],
         branch=branch,
         review_type="adversarial-review",
         dry_run=dry_run,
