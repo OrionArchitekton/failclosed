@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,6 +65,9 @@ class Setup:
         self.worktrees, self.log = tmp_path / "worktrees", tmp_path / "log.jsonl"
         self.gh_answer = tmp_path / "pull_requests.json"
         self.github = tmp_path / "origin.git"  # the repository that gh answers about
+        # The same commit ids in every run, so that no two share a short id by chance.
+        monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
         git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
         git(tmp_path, "init", "-q", "-b", "main", "repo")
         git(self.repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
@@ -387,7 +391,8 @@ def test_pull_request_is_looked_up_after_the_wait(setup):
         waited.append(seconds)
         setup.fake_gh([setup.pr()])
 
-    setup.monkeypatch.setattr(rrp.time, "sleep", sleep)
+    # Not the shared module: subprocess waits with the same time.sleep.
+    setup.monkeypatch.setattr(rrp, "time", SimpleNamespace(sleep=sleep))
     assert setup.run(sha=setup.old, skip_delay=False)["status"] == "MERGE_READY"
     assert waited == [0]
 
