@@ -163,6 +163,13 @@ Two more defects, neither of which ever ended `MERGE_READY`:
 
 ### Changed
 
+- **Behavior change: the exit code says whether the gate is open.** It is 0 only for
+  `MERGE_READY`, 3 for `BOTS_PENDING` (run it again later) and 1 for every other
+  status, with and without `--json`. Before, every finished run ended with 0, so
+  `run_review_pipeline.py ... && gh pr merge` merged whatever the review said. A
+  script that takes any code but 0 for a crash has to be changed: 1 and 3 are
+  answers now. A report that cannot be written, for example to a closed output,
+  never ends with 0.
 - The report for people (without `--json`) says why a review was refused, for
   example `Standard review: parse_error, refused because the output holds a number
   with too many digits to read (readable_json)`.

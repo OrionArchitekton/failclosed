@@ -30,6 +30,8 @@ that has to answer in the shape of ``review_schema.json``.
 
 Usage:
     python run_review_pipeline.py [--context PATH] [--skip-delay] [--dry-run] [--json]
+
+Exit code: 0 only for MERGE_READY, 3 for BOTS_PENDING, 1 for every other status.
 """
 
 from __future__ import annotations
@@ -789,7 +791,12 @@ def run_pipeline(
 # CLI
 # ---------------------------------------------------------------------------
 
-def main() -> None:
+def exit_code(result: dict) -> int:
+    """0 only when the gate is open, 3 when a later run can tell, 1 for any other status."""
+    return {"MERGE_READY": 0, "BOTS_PENDING": 3}.get(result.get("status"), 1)
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description="Post-push review pipeline orchestrator.")
     parser.add_argument("--context", required=True, help="Path to context JSON")
     parser.add_argument("--skip-delay", action="store_true", help="Skip the bot-wait delay")
@@ -813,6 +820,9 @@ def main() -> None:
         print(json.dumps(result, indent=2))
     else:
         _print_human(result)
+    # Fails when nobody can read the report. Without it the exit code could still be 0.
+    sys.stdout.flush()
+    return exit_code(result)
 
 
 def _refusal_reason(phase: dict) -> str:
@@ -880,4 +890,4 @@ def _print_human(result: dict) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

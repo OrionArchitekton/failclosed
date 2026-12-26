@@ -27,7 +27,8 @@ Flat single-directory layout, no package structure yet:
 Owns:
 
 - the fail-closed gate: parsing, contradiction checks, and status semantics
-  (`MERGE_READY`, `FINDINGS_REMAIN`, `THREADS_UNRESOLVED`, `BOTS_PENDING`)
+  (`MERGE_READY`, `FINDINGS_REMAIN`, `THREADS_UNRESOLVED`, `BOTS_PENDING`),
+  and the exit code: 0 only for `MERGE_READY`, 3 for `BOTS_PENDING`, else 1
 - the reviewer command seam (`reviewer_command`: prompt on stdin, output on stdout)
 - fetching, classifying, and resolving bot review threads
 - the three-way fix proof and its verdicts (`PROVEN`, `NOT_PROVEN`, `ERROR`)
