@@ -202,20 +202,25 @@ The exit code says whether the gate is open, with and without `--json`:
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The status is `MERGE_READY`. No other status ends with 0. |
+| `0` | The status is `MERGE_READY`. No other status ends with 0. `--help` does too, without a review, so do not pass on flags that you do not know. |
 | `1` | Any other status: do not merge. A usage error ends with 2, and a crash never with 0. |
 | `3` | `BOTS_PENDING`: too early to tell, run it again later. |
 
-So a merge can depend on it:
+So a merge can depend on it. The number and the commit come from the report of the
+same run, and `you/your-repo` has to be the repository in `repo_root`:
 
 ```bash
-python run_review_pipeline.py --context ctx.json --json > report.json &&
-  sha=$(python -c 'import json; print(json.load(open("report.json"))["sha"])') &&
-  gh pr merge 123 --repo you/your-repo --merge --match-head-commit "$sha"
+field() { python -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+
+report=$(python run_review_pipeline.py --context ctx.json --json) &&
+  number=$(field pr_number <<< "$report") &&
+  sha=$(field sha <<< "$report") &&
+  gh pr merge "$number" --repo you/your-repo --merge --match-head-commit "$sha"
 ```
 
-Do not put a pipe such as `| tee report.json` in there without `set -o pipefail`:
-the shell would then look at the exit code of `tee`.
+When nothing was merged, `cat <<< "$report"` shows why. Do not put a pipe such as
+`| tee report.json` behind the first command without `set -o pipefail`: the shell
+would then look at the exit code of `tee`.
 
 **Earlier versions, 0.2.0 among them, end with 0 after every finished run, also when
 the gate is closed.** There, `... && gh pr merge` merges every change. Read `status`
