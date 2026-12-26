@@ -8,7 +8,7 @@ behavior changes).
 
 ### Fixed
 
-Seventeen **fail-open** paths, each of which ended `MERGE_READY`. They share one
+Eighteen **fail-open** paths, each of which ended `MERGE_READY`. They share one
 root: the gate enumerated bad states and read missing evidence as clean. It now
 admits `MERGE_READY` only on positive evidence that every required phase ran,
 reported success, and carried the fields it must; anything else is
@@ -119,6 +119,62 @@ reported success, and carried the fields it must; anything else is
   word and did not become a finding is now `parse_error`. Behavior change: a
   checkbox such as `- [x] tests ran`, or a line that starts with a Markdown link,
   now blocks a text approval too.
+- **Fail-open: an approval for a commit that nobody reviewed.** The review ran in
+  a checkout picked by branch name, and the report repeated the `sha` of the
+  context beside it, unchecked. A stale local branch, a push during the review,
+  an open edit in your checkout, or a worktree that could not be created (the
+  review then read whatever was checked out) could each end in `MERGE_READY` for
+  the wrong commit. Only a `reviewer_command` of your own could get there, because
+  the old default never passed. Both passes now read exactly the commit in `sha`,
+  each in a temporary worktree of its own, and the report names the full id.
+  Behavior change: a `sha` that is missing, not a commit id, ambiguous or unknown
+  (after one fetch of the branch) blocks, and so does a worktree that cannot be
+  created or that is on another commit after the pass. A worktree of yours is no
+  longer used, and uncommitted edits are not part of the review.
+  The reviewer was not told the base either, so for a pull request into a release
+  branch it could compare with the trunk and miss changes. And the pull request
+  was the first one that `gh` listed for the branch name, which could be one from a
+  fork or one about another commit. Now it is the open one of the repository itself
+  whose head is the reviewed commit: without exactly one the gate stays closed, and
+  no thread of any pull request is read or answered. Both passes compare with its
+  base branch as it is on GitHub at that moment, and the report names that commit
+  too (`base`, `base_sha`). An empty change and one without a common history with
+  the base block. So does a pull request that is closed, pushed to or retargeted
+  during the review, and one whose base branch is rewritten or deleted during the
+  review; a base branch that only moves on does not block. Git replacement refs, which
+  can show other files under the same commit id, are switched off for the review.
+
+Two more defects, neither of which ever ended `MERGE_READY`:
+
+- **The default setup could never pass.** The default `reviewer_command` was
+  `codex exec --json -`, which prints a stream of events instead of a review, so
+  the gate refused every change and handed over no findings. The default is now
+  `codex exec --output-schema <this clone>/review_schema.json -`: Codex prints one
+  JSON object, a clean change reaches `MERGE_READY`, and a problem arrives as a
+  fix request. An event stream is still refused, whatever its messages say, and
+  the report now gives the reason (`review_not_event_stream`). Action needed: a
+  `failclosed.toml` copied from the earlier example holds the old command; delete
+  that line. The example no longer sets the key.
+- **Two kinds of output ended the tool with a traceback.** Very deeply nested JSON
+  and a number with thousands of digits (in JSON, or as the line number of a text
+  finding) are now refused as `parse_error`. Behavior change: JSON nested deeper
+  than 100 levels and a number longer than 100 characters are refused on every
+  Python version and with every setting.
+
+### Changed
+
+- The report for people (without `--json`) says why a review was refused, for
+  example `Standard review: parse_error, refused because the output holds a number
+  with too many digits to read (readable_json)`.
+- `NaN`, `Infinity` and a number such as `1e1000` in a JSON review are refused as
+  `parse_error`. They used to pass into the report, which was then not valid JSON.
+- The review prompt names the commit, its branch, the base and the `git diff`
+  command that shows the change.
+- Behavior change: a pull request from a fork is refused, with that reason in the
+  report. So is one whose branch name 100 or more open pull requests share.
+- The tool waits for the review bots before it looks up the pull request, so that
+  GitHub has time to show the push there.
+- What the tool fetches moves no branch, tag or `FETCH_HEAD` of your clone.
 
 ### Added
 

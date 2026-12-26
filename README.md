@@ -27,7 +27,8 @@ reviewer output passes through a hardened parser, and a gate **refuses to report
 `MERGE_READY`** when the output is:
 
 - unparseable (output that opens with `{` and is not valid JSON is not retried
-  as text),
+  as text; JSON nested deeper than 100 levels, a number longer than 100
+  characters, `NaN` and infinity count as unreadable),
 - schema-invalid (a required field is missing; a null, blank, or non-string
   verdict counts as missing, `findings` must be a list of objects, and a
   finding severity must be `critical`, `high`, `medium`, `low`, or the
@@ -63,7 +64,8 @@ It runs one path, with no advisory fallback:
 
 1. **Wait for review bots**, then fetch and classify their threads.
 2. **Run the reviewer** (standard pass, then an adversarial pass) through a
-   configurable command seam.
+   configurable command seam, each pass in a checkout of its own at exactly the
+   commit under review.
 3. **Parse** the output through the multi-shape parser.
 4. **Fail-closed gate**: any unparseable / schema-invalid / contradictory /
    ambiguous result becomes a `parse_error`, which blocks `MERGE_READY`, and
@@ -84,8 +86,56 @@ text (at most one `Verdict:` line, and findings as `- [high] path:line title` at
 the start of a line), so any command that honors the contract works:
 
 ```toml
-reviewer_command = "codex exec --json -"
+reviewer_command = "/path/to/your-reviewer"
 ```
+
+### The default reviewer
+
+Without that key, failclosed runs the Codex CLI:
+
+```sh
+codex exec --output-schema <this clone>/review_schema.json -
+```
+
+[`review_schema.json`](review_schema.json) asks for one JSON object with a
+verdict and a list of findings, and Codex prints only that object on stdout. Two
+answers of Codex CLI 0.180.0, the second one shortened. A corrected typo in a
+docstring:
+
+```json
+{"verdict":"pass","findings":[]}
+```
+
+Both review passes answered like this, and the status was `MERGE_READY`. An
+average that divides by `len(values) - 1`:
+
+```json
+{"verdict":"fix","findings":[{"severity":"high","file":"calc.py","line_start":6,"title":"Average divides by one fewer element","body":"...","recommendation":"Divide by `len(values)` ..."}]}
+```
+
+The status was `FINDINGS_REMAIN`, with the finding in `fix_requests`.
+
+The default used to be `codex exec --json -`, and it could never pass. `--json`
+prints a stream of events, one JSON object per line, with the review inside one
+of them:
+
+```text
+{"type":"thread.started","thread_id":"..."}
+{"type":"turn.started"}
+...
+{"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"**Verdict: pass**\n\nNo correctness bugs, ...","phase":"final_answer"}}
+{"type":"turn.completed","usage":{...}}
+```
+
+The gate refuses every such stream, because it also carries tool results, and
+with them text from the code under review. **If you copied `failclosed.toml.example` before this
+change, delete the `reviewer_command` line from your `failclosed.toml`.** The
+report names the reason: `review_not_event_stream`.
+
+The default needs `codex` on the `PATH`, signed in, with the `--output-schema`
+option. If it is missing or fails, the gate stays closed.
+
+### Answers in JSON
 
 A JSON approval (`pass` or `approve`) counts only when it is the whole answer.
 Whitespace around it is fine, and so is one code fence that holds only that
@@ -97,9 +147,9 @@ out. A verdict object that does not approve is still read out of prose (exactly
 one verdict object, the first JSON object, with no text verdict or finding
 markers beside it), because it blocks anyway.
 
-The built-in prompt asks for a verdict and findings, not for JSON. If your
-reviewer answers in JSON with a sentence around it, add the instruction yourself
-with a small wrapper command:
+The built-in prompt asks for a verdict and findings, not for JSON; with the
+default reviewer the schema does that. If another reviewer answers in JSON with a
+sentence around it, add the instruction yourself with a small wrapper command:
 
 ```sh
 #!/bin/sh
@@ -130,8 +180,8 @@ The product is not the reviewer. The product is the gate that distrusts it.
 
 > **PyPI package note:** The package at `pypi.org/project/failclosed/` (`nickharris808/failclosed`, ASGI middleware) is an unrelated project. Get this merge-admission gate by cloning `https://github.com/OrionArchitekton/failclosed` (`git clone`), then run it from the clone with `python run_review_pipeline.py --context ctx.json --json` as shown below. Installable packaging is not supported yet.
 
-Requires Python 3.9+ and the `gh` CLI (authenticated). Reviewer overrides via
-`failclosed.toml` require Python 3.11+.
+Requires Python 3.9+, the `gh` CLI (authenticated) and, for the default
+reviewer, the Codex CLI. Reviewer overrides via `failclosed.toml` require Python 3.11+.
 
 ```bash
 git clone https://github.com/OrionArchitekton/failclosed
@@ -153,12 +203,35 @@ reports `MERGE_READY`. `--non-blocking`
 returns `BOTS_PENDING` immediately when the push is younger than the bot-wait
 window instead of sleeping.
 
+`sha` is the commit under review, in full or as an unambiguous short id. Each
+pass reads that commit in a temporary worktree of its own, never in your
+checkout: another branch or an open edit there plays no part. If the commit is
+missing from the context, still unknown after one `git fetch` of the branch, or
+cannot be checked out, or if the reviewer leaves it, the pass is an error and
+the gate stays closed. The report names the full commit in `sha`.
+
+The pull request is the open one from `branch` whose head is that commit. Without
+exactly one there is no approval, and no bot thread is read or answered. A pull
+request from a fork is refused. So is every pull request of a branch name that 100
+or more open ones share, because the list may then be cut off.
+
+Both passes compare the commit with the base branch as it is on GitHub when the
+review starts. A change that is empty or has no common history with it is not
+approved. Before `MERGE_READY` the tool looks once more: the pull request must
+still be open, with the same head, the same base branch and the same merge base.
+
+The approval holds for `base_sha`, the base commit in the report. The base branch
+may move on during and after the review; what others merge there in the meantime
+is not part of it. A pull request that gets another base branch needs a new run,
+and so does one whose base branch was rewritten (a force push).
+
 ## Wiring it in
 
 Write the context JSON from a `post-push` git hook or a GitHub Action after a
 push to a PR branch, then invoke failclosed. The deterministic status is the
 signal a merge gate consumes: `MERGE_READY` is the only status that clears the
-gate.
+gate. Merge with the commit that the report names, so that a later push is not
+merged along with it: `gh pr merge --match-head-commit <sha>`.
 
 ## Configuration
 
@@ -187,17 +260,28 @@ the limits known today; there may be others.
 - **Only the verdict and the findings of a JSON approval are read.** A `pass`
   that reports a problem in its summary, in an extra key such as `blockers`, or
   in a second verdict nested inside it still counts as an approval. So does one
-  whose finding below `fix_threshold` describes a serious problem in words.
+  whose finding below `fix_threshold` describes a serious problem in words. The
+  schema of the default reviewer has no place for a summary or an extra key, but
+  the gate does not check an answer against that schema.
 - **A verdict or finding in any other form than the documented ones is not
   seen.** Beside a `Verdict: pass` line, a numbered `1. [critical] ...`, a
   `Final verdict: fix`, a full-width colon, or a YAML list of findings does not
   stop the approval. Broken JSON that does not open the output, such as one
   behind a sentence, is read as text too.
+- **A pull request from a fork is refused.** That holds for a contributor who works
+  in a clone of the fork and for a maintainer who has checked out the branch of a
+  contributor. A fork can have the same branch name and the same commit as the
+  repository itself, and the tool cannot tell yet that the fork is meant. When
+  both have an open pull request, the one of the repository itself counts.
+- **A base branch that is rewritten after the report is not noticed.** The tool
+  reads the base branch at the start and at the end of a run, not when you merge.
 
-Some good reviews are refused as well. A line that opens with a bracketed word,
-such as `- [x] tests ran` or a Markdown link, blocks a text approval, and so does
-a JSON object quoted anywhere in the text or a code block starting with `{` at
-the top of it.
+Some good reviews are refused as well. A commit that your clone does not have is
+fetched only from `origin`, so there is no approval if the base commit is missing
+and `origin` is another repository than the one of the pull request. A line that
+opens with a bracketed word, such as `- [x] tests ran` or a Markdown link, blocks a
+text approval, and so does a JSON object quoted anywhere in the text or a code
+block starting with `{` at the top of it.
 
 ## Three-way fix proof
 

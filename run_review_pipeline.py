@@ -25,7 +25,8 @@ The reviewer is invoked as a configurable subprocess command
   - reads the reviewer's output from the command's STDOUT.
 The captured stdout is handed unchanged to the parser functions in
 ``parse_codex_output``. Any executable that honors this stdin->stdout contract
-can be plugged in; the default merely shells out to a generic ``codex exec``.
+can be plugged in; the default merely shells out to a generic ``codex exec``
+that has to answer in the shape of ``review_schema.json``.
 
 Usage:
     python run_review_pipeline.py [--context PATH] [--skip-delay] [--dry-run] [--json]
@@ -36,12 +37,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 # ---------------------------------------------------------------------------
 # Resolve sibling imports
@@ -62,6 +68,7 @@ from parse_codex_output import (
     unfixable_findings,
 )
 from resolve_bot_threads import run as resolve_bot_threads_run
+from three_way_proof import scrubbed_env
 
 # ---------------------------------------------------------------------------
 # Config
@@ -77,7 +84,12 @@ DEFAULT_TRUNK_BRANCHES = ["main", "master"]
 # Reviewer provider seam. The command receives the review prompt on stdin and
 # returns the reviewer output on stdout. Override via failclosed.toml. The
 # default references a generic `codex exec`; no private plugin path is baked in.
-DEFAULT_REVIEWER_COMMAND = "codex exec --json -"
+# The schema makes the answer one JSON object, the form the gate can approve.
+# No --json here: that prints a stream of events, not the review. A list, not a
+# string, so that a space in the path of this clone does no harm.
+DEFAULT_REVIEWER_COMMAND = [
+    "codex", "exec", "--output-schema", str(SCRIPT_DIR / "review_schema.json"), "-",
+]
 
 # Seconds to wait for bot reviews to land before phase 1.
 DEFAULT_BOT_WAIT_SECONDS = 240
@@ -152,31 +164,48 @@ def _reviewer_argv(reviewer_command: Any) -> list:
 
 
 # ---------------------------------------------------------------------------
-# PR number resolution
+# PR resolution
 # ---------------------------------------------------------------------------
 
-def resolve_pr_number(repo_root: str, branch: str) -> Optional[int]:
-    """Resolve the PR number for a branch using gh CLI.
+# gh returns no more pull requests than this and does not say that it left some out.
+PR_LIST_LIMIT = 100
 
-    Uses `gh pr list --head <branch>` which works regardless of which branch
-    is currently checked out locally.
+
+def _gh(repo_root: str, *args: str) -> str:
+    """Run gh in `repo_root` and return its output; RuntimeError when it fails."""
+    result = subprocess.run(["gh", *args], capture_output=True, text=True, cwd=repo_root)
+    if result.returncode != 0:
+        raise RuntimeError(f"gh {' '.join(args[:2])} failed: {result.stderr.strip()[-300:]}")
+    return result.stdout.strip()
+
+
+def resolve_pr(repo_root: str, branch: str, commit: str) -> dict:
+    """The one open PR whose head is `commit`; RuntimeError without exactly one.
+
+    The branch name only narrows the search: after another push the PR is about
+    another commit. A PR from a fork never counts, since it can have the same
+    branch name and the same commit. `baseCommit` is the base branch as it is now,
+    in the repository of the PR: `baseRefOid` can be an older commit, and
+    origin can be another repository.
     """
-    try:
-        result = subprocess.run(
-            ["gh", "pr", "list", "--head", branch, "--json", "number", "--limit", "1"],
-            capture_output=True,
-            text=True,
-            cwd=repo_root,
-        )
-        if result.returncode != 0:
-            print(f"[resolve_pr] gh pr list failed: {result.stderr.strip()}", file=sys.stderr)
-            return None
-        prs = json.loads(result.stdout)
-        if prs:
-            return int(prs[0]["number"])
-    except Exception as e:
-        print(f"[resolve_pr] Error: {e}", file=sys.stderr)
-    return None
+    listed = json.loads(_gh(
+        repo_root, "pr", "list", "--head", branch, "--limit", str(PR_LIST_LIMIT),
+        "--json", "number,baseRefName,headRefOid,isCrossRepository"))
+    if len(listed) >= PR_LIST_LIMIT:
+        raise RuntimeError(
+            f"{PR_LIST_LIMIT} or more open pull requests from branches named {branch}: the list may be cut off")
+    matching = [pr for pr in listed if pr["headRefOid"] == commit]
+    prs = [pr for pr in matching if pr["isCrossRepository"] is False]
+    if matching and not prs:
+        raise RuntimeError(f"pull request #{matching[0]['number']} comes from a fork, which is not supported")
+    if len(prs) != 1:
+        raise RuntimeError(f"{len(prs) or 'no'} open pull requests with the head commit {commit}")
+    base = prs[0]["baseRefName"]
+    base_commit = _gh(repo_root, "api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{quote(base)}",
+                      "--jq", ".object.sha")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", base_commit):
+        raise RuntimeError(f"no commit id for the base branch {base}")
+    return {**prs[0], "baseCommit": base_commit}
 
 
 # ---------------------------------------------------------------------------
@@ -200,16 +229,9 @@ def phase1_bot_threads(
     branch: str,
     config: dict,
     pr_number: Optional[int] = None,
-    skip_delay: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Phase 1: Resolve bot-authored review threads."""
-    bot_wait = config["bot_wait_seconds"]
-    if not skip_delay:
-        # Wait for bot reviews to land.
-        print(f"[phase1] Waiting {bot_wait}s for bot reviews to land...", file=sys.stderr)
-        time.sleep(bot_wait)
-
     print("[phase1] Fetching bot threads...", file=sys.stderr)
     try:
         result = resolve_bot_threads_run(
@@ -232,119 +254,141 @@ def phase1_bot_threads(
     }
 
 
-def _find_existing_worktree(repo_root: str, branch: str) -> Optional[str]:
-    """Check if the branch already has a worktree checked out somewhere."""
-    try:
-        result = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            capture_output=True, text=True, cwd=repo_root,
-        )
-        worktree_path = None
-        for line in result.stdout.splitlines():
-            if line.startswith("worktree "):
-                worktree_path = line[len("worktree "):]
-            elif line.startswith("branch refs/heads/") and worktree_path:
-                wt_branch = line[len("branch refs/heads/"):]
-                if wt_branch == branch:
-                    return worktree_path
-                worktree_path = None
-    except Exception:
-        pass
-    return None
+def _git_env() -> dict:
+    """The environment for git calls of this tool and of the reviewer.
 
-
-def _ensure_on_branch(repo_root: str, branch: str, worktree_dir: str) -> Optional[str]:
-    """Ensure we can run the reviewer from the right branch.
-
-    Returns the effective cwd to use (existing worktree or new temp worktree),
-    or None if already on the right branch / unable to create a worktree.
+    Without the variables a calling git hook leaves behind, which would point
+    to another repository, and without replacement refs, which would show other
+    files under the id of the commit.
     """
-    # Check if we're already on the branch
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, cwd=repo_root,
-        )
-        if result.stdout.strip() == branch:
-            return None
-    except Exception:
-        pass
+    return {**scrubbed_env(), "GIT_NO_REPLACE_OBJECTS": "1"}
 
-    # Check for existing worktree with this branch
-    existing = _find_existing_worktree(repo_root, branch)
-    if existing:
-        print(f"[review] Using existing worktree at {existing} for branch {branch}", file=sys.stderr)
-        return existing
 
-    # Create temporary worktree
-    worktree_path = str(Path(worktree_dir) / f"review-worktree-{branch.replace('/', '-')}")
-    subprocess.run(["git", "worktree", "remove", "--force", worktree_path],
-                   capture_output=True, cwd=repo_root)
+def _git(repo: str, *args: str) -> str:
+    """Run git in `repo` and return its output; RuntimeError when it fails.
+
+    Without hooks, which could edit the checkout.
+    """
     result = subprocess.run(
-        ["git", "worktree", "add", worktree_path, branch],
-        capture_output=True, text=True, cwd=repo_root,
+        ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", *args],
+        capture_output=True, text=True, env=_git_env(),
     )
     if result.returncode != 0:
-        subprocess.run(["git", "fetch", "origin", branch], capture_output=True, cwd=repo_root)
-        result = subprocess.run(
-            ["git", "worktree", "add", worktree_path, branch],
-            capture_output=True, text=True, cwd=repo_root,
-        )
-        if result.returncode != 0:
-            print(f"[review] Failed to create worktree: {result.stderr.strip()}", file=sys.stderr)
-            return None
-
-    print(f"[review] Created temp worktree at {worktree_path} for branch {branch}", file=sys.stderr)
-    return worktree_path
+        raise RuntimeError(f"git {args[0]} failed: {result.stderr.strip()[-300:]}")
+    return result.stdout.strip()
 
 
-def _cleanup_worktree(repo_root: str, worktree_path: str, worktree_dir: str) -> None:
-    """Remove a temporary review worktree (only ones we created, not user worktrees)."""
-    temp_prefix = str(Path(worktree_dir) / "review-worktree-")
-    if not worktree_path.startswith(temp_prefix):
-        return  # Don't clean up user's existing worktrees
+def _fetch(repo_root: str, what: str) -> None:
+    """Get `what` from origin. Adds objects only: no ref, tag or FETCH_HEAD changes."""
+    _git(repo_root, "fetch", "--quiet", "--no-tags", "--refmap=", "--no-write-fetch-head",
+         "origin", what)
+
+
+def _resolve_commit(repo_root: str, sha: Any, branch: str) -> str:
+    """The full id of the commit that the context names; RuntimeError without one.
+
+    Only a hex id counts: a branch, a tag or HEAD can move during the review.
+    """
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{4,64}", sha):
+        raise RuntimeError("the context names no commit id in 'sha'")
+    for fetch in (False, True):
+        with suppress(RuntimeError):
+            if fetch:
+                _fetch(repo_root, f"refs/heads/{branch}")
+            # Looks for objects only: a branch or tag can be named like a short id.
+            found = _git(repo_root, "rev-parse", f"--disambiguate={sha}").split()
+            commits = [x for x in found if _git(repo_root, "cat-file", "-t", x) == "commit"]
+            if len(commits) == 1:
+                return commits[0]
+    raise RuntimeError(f"commit {sha} is unknown or ambiguous, also after a fetch of {branch}")
+
+
+def _check_comparison(repo_root: str, base_commit: str, commit: str) -> List[str]:
+    """The merge bases, on which the reviewed change depends.
+
+    RuntimeError unless `commit` adds a change to its base that git can show.
+    """
     try:
-        subprocess.run(["git", "worktree", "remove", "--force", worktree_path],
-                       capture_output=True, cwd=repo_root)
-        print(f"[review] Cleaned up temp worktree {worktree_path}", file=sys.stderr)
-    except Exception:
-        pass
+        _git(repo_root, "cat-file", "-e", f"{base_commit}^{{commit}}")
+    except RuntimeError:
+        _fetch(repo_root, base_commit)
+    if not _git(repo_root, "diff", "--name-only", f"{base_commit}...{commit}"):
+        raise RuntimeError(f"nothing to review: {commit} adds no change to its base {base_commit}")
+    return sorted(_git(repo_root, "merge-base", "--all", base_commit, commit).split())
 
 
-def _build_review_prompt(review_type: str, branch: str) -> str:
+@contextmanager
+def _review_checkout(repo_root: str, commit: str, worktree_dir: str) -> Iterator[str]:
+    """A new worktree for one review pass, detached at `commit`, removed afterwards.
+
+    Never the checkout of the user: its branch and files can differ from the
+    commit. RuntimeError when HEAD is not the commit, before or after the pass.
+    """
+    parent = Path(worktree_dir).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="review-worktree-", dir=parent)
+
+    def check(when: str) -> None:
+        head = _git(path, "rev-parse", "--verify", "HEAD")
+        if head != commit:
+            raise RuntimeError(f"the checkout was at {head} {when} the pass, not at {commit}")
+
+    try:
+        _git(repo_root, "worktree", "add", "--detach", path, commit)
+        check("before")
+        yield path
+        check("after")
+    finally:
+        with suppress(Exception):
+            _git(repo_root, "worktree", "remove", "--force", path)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _build_review_prompt(
+    review_type: str, branch: str, commit: str, base: str, base_commit: str
+) -> str:
     """Build the review prompt fed to the reviewer command on stdin.
 
     review_type is "review" (standard) or "adversarial-review". The reviewer
     is expected to emit findings that parse_codex_output can consume.
     """
-    scope = f"the diff on branch {branch}" if branch else "the current changes"
+    scope = f"commit {commit} of branch {branch}"
+    where = (
+        f" The checkout is detached at that commit on purpose. The change is everything "
+        f"that commit adds to its base, branch {base} at commit {base_commit}: "
+        f"`git diff {base_commit}...{commit}`. If you cannot see the change, the verdict is 'fix'."
+    )
     if review_type == "adversarial-review":
         return (
             f"Adversarially review {scope}. Actively try to break the change: "
             f"hunt for correctness bugs, edge cases, regressions, security and "
             f"data-integrity hazards. Report findings with file, line, severity, "
             f"and a recommendation. Emit a verdict of 'pass' or 'fix'."
-        )
+        ) + where
     return (
         f"Review {scope} for correctness bugs, regressions, and quality issues. "
         f"Report findings with file, line, severity, and a recommendation. "
         f"Emit a verdict of 'pass' or 'fix'."
-    )
+    ) + where
 
 
 def phase2_review(
     repo_root: str,
     config: dict,
+    commit: str,
+    base: str,
+    base_commit: str,
     branch: str = "",
     review_type: str = "review",
     dry_run: bool = False,
 ) -> dict:
     """Phase 2/3: Run the standard or adversarial reviewer through the seam.
 
-    Invokes the configured `reviewer_command`, feeding the review prompt on
-    stdin and capturing stdout, then runs the captured stdout through the
-    fail-closed parser. The fail-closed gate (load-bearing) refuses to treat
-    parseable-but-schema-invalid or unparseable output as a clean review.
+    Invokes the configured `reviewer_command` in a new checkout of `commit` (a
+    full id), feeding the review prompt on stdin and capturing stdout, then runs
+    the captured stdout through the fail-closed parser. The fail-closed gate
+    (load-bearing) refuses to treat parseable-but-schema-invalid or unparseable
+    output as a clean review.
     """
     if review_type == "adversarial-review" and not config["adversarial_review"]:
         return {"status": "skipped", "reason": "adversarial_review is disabled"}
@@ -353,44 +397,27 @@ def phase2_review(
     if not argv:
         return {"status": "skipped", "reason": "reviewer_command is empty"}
 
-    worktree_dir = config["worktree_dir"]
+    prompt = _build_review_prompt(review_type, branch, commit, base, base_commit)
 
-    # Ensure we're on the PR branch (create worktree if needed)
-    worktree_path = None
-    effective_cwd = repo_root
-    if branch:
-        worktree_path = _ensure_on_branch(repo_root, branch, worktree_dir)
-        if worktree_path:
-            effective_cwd = worktree_path
-
-    prompt = _build_review_prompt(review_type, branch)
-
-    print(f"[phase2] Running reviewer: {' '.join(argv)} (cwd: {effective_cwd})", file=sys.stderr)
     if dry_run:
-        if worktree_path:
-            _cleanup_worktree(repo_root, worktree_path, worktree_dir)
         return {"status": "dry_run", "command": argv}
 
     try:
-        result = subprocess.run(
-            argv,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=config["reviewer_timeout_seconds"],
-            cwd=effective_cwd,
-        )
+        with _review_checkout(repo_root, commit, config["worktree_dir"]) as cwd:
+            print(f"[phase2] Running reviewer: {' '.join(argv)} (cwd: {cwd})", file=sys.stderr)
+            result = subprocess.run(
+                argv,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=config["reviewer_timeout_seconds"],
+                cwd=cwd,
+                env=_git_env(),
+            )
     except subprocess.TimeoutExpired:
-        if worktree_path:
-            _cleanup_worktree(repo_root, worktree_path, worktree_dir)
         return {"status": "timeout", "timeout_seconds": config["reviewer_timeout_seconds"]}
     except Exception as e:
-        if worktree_path:
-            _cleanup_worktree(repo_root, worktree_path, worktree_dir)
         return {"status": "error", "error": str(e)}
-    finally:
-        if worktree_path:
-            _cleanup_worktree(repo_root, worktree_path, worktree_dir)
 
     output = result.stdout
     raw_output_hash = hashlib.sha256(
@@ -466,16 +493,29 @@ def phase2_review(
 
 def phase5_final_sweep(
     repo_root: str,
-    pr_number: Optional[int] = None,
+    branch: str,
+    commit: str,
+    pr: dict,
     dry_run: bool = False,
 ) -> dict:
-    """Phase 5: Final bot thread sweep after all fixes."""
+    """Phase 5: Final bot thread sweep after all fixes, then a last look at the PR.
+
+    An error unless `commit` is still the head of the same open PR into the same
+    base branch, with the same merge base. The base branch itself may have moved on.
+    """
     print("[phase5] Running final bot thread sweep...", file=sys.stderr)
     try:
         result = resolve_bot_threads_run(
             repo_path=repo_root,
-            pr_number=pr_number,
+            pr_number=pr["number"],
         )
+        now = resolve_pr(repo_root, branch, commit)
+        if (now["number"], now["baseRefName"]) != (pr["number"], pr["baseRefName"]):
+            raise RuntimeError(
+                f"the pull request changed during the review: now #{now['number']} into {now['baseRefName']}")
+        if _check_comparison(repo_root, now["baseCommit"], commit) != pr.get("mergeBases"):
+            raise RuntimeError(
+                f"the base branch {pr['baseRefName']} changed during the review: the commit now has another merge base")
     except Exception as e:
         return {"status": "error", "error": str(e)}
 
@@ -556,7 +596,7 @@ def run_pipeline(
 
     repo_root = ctx["repo_root"]
     branch = ctx["branch"]
-    sha = ctx["sha"]
+    sha = ctx.get("sha")
     pushed_at = ctx.get("pushed_at", "")
 
     bot_wait = config["bot_wait_seconds"]
@@ -581,28 +621,40 @@ def run_pipeline(
         # Enough time has elapsed (or no pushed_at) — proceed without sleeping.
         skip_delay = True
 
-    # Resolve PR number from branch (works even when canonical home is on a different branch)
-    pr_number = resolve_pr_number(repo_root, branch)
-    if pr_number:
-        print(f"[pipeline] Resolved PR #{pr_number} for branch {branch}", file=sys.stderr)
-    else:
-        print(f"[pipeline] WARNING: Could not resolve PR number for branch {branch}", file=sys.stderr)
+    if not skip_delay:
+        # Wait for bot reviews to land, and for GitHub to show the push in the PR.
+        print(f"[pipeline] Waiting {bot_wait}s for bot reviews to land...", file=sys.stderr)
+        time.sleep(bot_wait)
+
+    # The one commit that both passes read, and the one PR whose head it is: its
+    # base and its threads count. Without both there is no review, and each phase
+    # is an error.
+    pr: dict = {}
+    commit = no_review = None
+    try:
+        commit = _resolve_commit(repo_root, sha, branch)
+        pr = resolve_pr(repo_root, branch, commit)
+        pr["mergeBases"] = _check_comparison(repo_root, pr["baseCommit"], commit)
+    except Exception as e:
+        no_review = {"status": "error", "error": str(e)}
+        print(f"[pipeline] No review of branch {branch}: {e}", file=sys.stderr)
 
     report: Dict[str, Any] = {
         "repo_root": repo_root,
         "branch": branch,
-        "sha": sha,
-        "pr_number": pr_number,
+        "sha": commit or sha,
+        "base": pr.get("baseRefName"),
+        "base_sha": pr.get("baseCommit"),
+        "pr_number": pr.get("number"),
         "phases": {},
     }
 
     # --- Phase 1: Bot thread resolution ---
-    p1 = phase1_bot_threads(
+    p1 = no_review if not pr else phase1_bot_threads(
         repo_root=repo_root,
         branch=branch,
         config=config,
-        pr_number=pr_number,
-        skip_delay=skip_delay,
+        pr_number=pr["number"],
         dry_run=dry_run,
     )
     report["phases"]["1_bot_threads"] = p1
@@ -634,9 +686,12 @@ def run_pipeline(
                 print(f"[phase1] Failed to resolve {thread['id']}: {e}", file=sys.stderr)
 
     # --- Phase 2: Standard review ---
-    p2 = phase2_review(
+    p2 = no_review or phase2_review(
         repo_root=repo_root,
         config=config,
+        commit=commit,
+        base=pr["baseRefName"],
+        base_commit=pr["baseCommit"],
         branch=branch,
         review_type="review",
         dry_run=dry_run,
@@ -656,9 +711,12 @@ def run_pipeline(
         })
 
     # --- Phase 3: Adversarial review ---
-    p3 = phase2_review(
+    p3 = no_review or phase2_review(
         repo_root=repo_root,
         config=config,
+        commit=commit,
+        base=pr["baseRefName"],
+        base_commit=pr["baseCommit"],
         branch=branch,
         review_type="adversarial-review",
         dry_run=dry_run,
@@ -685,9 +743,11 @@ def run_pipeline(
     report["phases"]["4_rereviews_needed"] = findings_remain
 
     # --- Phase 5: Final sweep ---
-    p5 = phase5_final_sweep(
+    p5 = no_review if not pr else phase5_final_sweep(
         repo_root=repo_root,
-        pr_number=pr_number,
+        branch=branch,
+        commit=commit,
+        pr=pr,
         dry_run=dry_run,
     )
     report["phases"]["5_final_sweep"] = p5
@@ -755,12 +815,26 @@ def main() -> None:
         _print_human(result)
 
 
+def _refusal_reason(phase: dict) -> str:
+    """Why a review phase was refused, for the human report ("" when it was not)."""
+    if phase.get("status") == "error":
+        return f", refused because {str(phase.get('error'))[:300]}"
+    if phase.get("status") != "parse_error":
+        return ""
+    parsed = phase["parsed_review"]
+    reason = (parsed["parse_warnings"] or ["fields are missing or malformed"])[0]
+    fields = f" ({', '.join(parsed['missing_fields'][:5])})" if parsed["missing_fields"] else ""
+    return f", refused because {reason[:300]}{fields}"
+
+
 def _print_human(result: dict) -> None:
     status = result.get("status", "unknown")
     branch = result.get("branch", "?")
     sha = result.get("sha", "?")
 
     print(f"Pipeline result for {branch} ({sha}): {status}")
+    if result.get("base_sha"):
+        print(f"Base: {result['base']} ({result['base_sha']})")
     print()
 
     phases = result.get("phases", {})
@@ -778,7 +852,11 @@ def _print_human(result: dict) -> None:
         if pstatus == "ok":
             print(f"  {label}: verdict={p.get('verdict')}, findings={p.get('total_findings', 0)}, fixable={len(p.get('fixable_findings', []))}")
         else:
-            print(f"  {label}: {pstatus}")
+            print(f"  {label}: {pstatus}{_refusal_reason(p)}")
+
+    p5 = phases.get("5_final_sweep", {})
+    if p5.get("status") == "error":
+        print(f"  Final sweep: error{_refusal_reason(p5)}")
 
     # Fix requests
     fixes = result.get("fix_requests", [])

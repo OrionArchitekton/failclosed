@@ -17,6 +17,7 @@ Flat single-directory layout, no package structure yet:
 - `parse_codex_output.py` — multi-shape hardened parser (structured JSON, JSON embedded in prose, native text)
 - `resolve_bot_threads.py`, `fetch_comments.py`, `graphql_helpers.py` — bot review-thread handling via the GitHub GraphQL API
 - `three_way_proof.py`: three-way fix proof: fail before, pass after, fail on revert, ran-marker every run
+- `review_schema.json`: the answer the default reviewer command asks Codex for (verdict and findings)
 - `bot_authors.yaml` — review-bot author classification
 - `failclosed.toml.example` — every optional configuration key, documented
 - `test_*.py` — pytest suites alongside the modules they cover

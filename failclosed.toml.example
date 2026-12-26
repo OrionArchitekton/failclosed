@@ -14,7 +14,13 @@ trunk_branches = ["main", "master"]
 # any verdict other than "pass" or "approve". The command must exit 0. Any
 # command that honors the stdin -> stdout contract works. The seam is
 # vendor-neutral.
-reviewer_command = "codex exec --json -"
+#
+# Leave this key out to keep the default, which is
+#   codex exec --output-schema <this clone>/review_schema.json -
+# Codex then answers with one JSON object, and the gate can approve that. Do not
+# set "codex exec --json -", the value in earlier copies of this file: it prints
+# a stream of events instead of a review, and the gate refuses every one.
+# reviewer_command = "/path/to/your-reviewer"
 
 # Seconds to wait for review bots to land before the first phase.
 bot_wait_seconds = 240
@@ -30,7 +36,7 @@ reviewer_timeout_seconds = 600
 # Run a second, adversarial review pass after the standard one.
 adversarial_review = true
 
-# Working directory for temporary review worktrees.
+# Directory for the temporary worktrees, a new one for each review pass.
 worktree_dir = "/tmp"
 
 # Only resolve bot threads older than this, in minutes.
